@@ -105,6 +105,12 @@ pub fn ensure_parent(path: &Path) {
 }
 
 fn write_text(path: &Path, content: &str) -> std::io::Result<()> {
+    if clipboard::is_truncated_preview(content) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "refusing to write truncated clipboard preview (first 128 bytes only) over a file",
+        ));
+    }
     ensure_parent(path);
     fs::write(path, content.as_bytes())
 }
@@ -344,6 +350,13 @@ fn main() {
             }
 
             if cfg.from_llm {
+                if clipboard::is_truncated_preview(&text) {
+                    eprintln!(
+                        "clipout: refusing to write files: clipboard is a truncated preview (first 128 bytes only)."
+                    );
+                    process::exit(1);
+                }
+
                 let dest_path: PathBuf = match &cfg.positional {
                     Some(p) => {
                         let pb = PathBuf::from(p);
@@ -376,9 +389,12 @@ fn main() {
                     };
 
                     ensure_parent(&out);
-                    if write_text(&out, &it.content).is_ok() {
-                        println!("{}", out.display());
-                        written.push(out);
+                    match write_text(&out, &it.content) {
+                        Ok(()) => {
+                            println!("{}", out.display());
+                            written.push(out);
+                        }
+                        Err(e) => eprintln!("clipout: {}: {}", out.display(), e),
                     }
                 }
 
@@ -458,9 +474,21 @@ fn main() {
 
     if clipboard::has_format(clipboard::CF_UNICODETEXT) {
         let text = clipboard::get_text().unwrap_or_default();
+        if !skip_write && clipboard::is_truncated_preview(&text) {
+            eprintln!(
+                "clipout: refusing to write {}: clipboard is a truncated preview (first 128 bytes only).",
+                dest_path.display()
+            );
+            process::exit(1);
+        }
         if !skip_write {
-            let _ = write_text(&dest_path, &text);
-            println!("Text written {}", dest_path.display());
+            match write_text(&dest_path, &text) {
+                Ok(()) => println!("Text written {}", dest_path.display()),
+                Err(e) => {
+                    eprintln!("clipout: failed to write {}: {}", dest_path.display(), e);
+                    process::exit(1);
+                }
+            }
         } else {
             println!("\n{}\n", text);
         }

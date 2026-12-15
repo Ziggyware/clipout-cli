@@ -13,6 +13,20 @@ pub const CF_BITMAP: u32 = 2;
 pub const CF_DIB: u32 = 8;
 pub const CF_DIBV5: u32 = 17;
 
+/// Prefix emitted by tools that copy only a truncated preview of a file
+/// (first 128 bytes) to the clipboard instead of its full contents.
+/// Writing such text over a file would destroy the original, so callers
+/// must refuse to output it to disk.
+pub const TRUNCATED_PREVIEW_PREFIX: &str =
+    "This is only the first 128 bytes of the file contents";
+
+/// True when `text` starts with the truncated-preview prefix (a leading
+/// BOM is tolerated).
+pub fn is_truncated_preview(text: &str) -> bool {
+    text.strip_prefix('\u{FEFF}').unwrap_or(text)
+        .starts_with(TRUNCATED_PREVIEW_PREFIX)
+}
+
 pub fn has_format(fmt: u32) -> bool {
     unsafe { IsClipboardFormatAvailable(fmt) != 0 }
 }
