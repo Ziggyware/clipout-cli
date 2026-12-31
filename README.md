@@ -29,7 +29,22 @@ The binary lands at `target\release\clipout.exe`.
 The checked-in [`.cargo/config.toml`](.cargo/config.toml) statically links the
 CRT so `clipout.exe` needs no Visual C++ redistributable. See
 [RUST_CONFIG.md](RUST_CONFIG.md) for the full toolchain, Cargo config, and
-offline-verification setup instructions.
+verification setup instructions.
+
+### Verification without Windows
+
+The current sources were built and unit-tested on Linux using a Rust 1.88.0
+toolchain pulled from npm (`registry.npmjs.org/@rustbin/...`) because `rustup`
+was unavailable: 18 logic tests plus 2 clipboard tests pass with `-D warnings`.
+The whole recipe is scripted:
+
+```bash
+scripts/verify-linux.sh    # downloads/caches the toolchain, builds, tests
+```
+
+It compiles the crate against checked-in Win32 stubs, so it catches syntax, type,
+borrow, and parser/path regressions — but the real `winapi` link and clipboard
+round-trip still need `cargo build --release` on Windows.
 
 ### Put it on your PATH
 
@@ -114,6 +129,17 @@ clipout                         # Echo plain clipboard text to the console
 - **Truncated previews.** `clipin --summary` puts a 128-byte text preview *and* the full `CF_HDROP` file list on the clipboard. `clipout` pastes the real files by default, and refuses to write the truncated text over a file if no file-drop is present.
 - **Encoding.** Text files are written as clean UTF-8 (no byte-order mark). Line endings in extracted bundle text files are normalized to CRLF.
 - **Errors & diagnostics.** Unknown flags are reported instead of silently ignored, binary files are not diffed as text, unsafe bundle paths (`..\`, drive letters, `CON`/`NUL`) are skipped, and `--trace` shows detected clipboard formats and mode decisions.
+
+## Testing
+
+```powershell
+cargo test                 # 20 unit tests (bundle parser, paths, config, clipboard helpers)
+cargo clippy -- -D warnings
+```
+
+On a non-Windows host, run `scripts/verify-linux.sh` instead; it fetches a
+matching Rust toolchain from npm if needed and runs the same tests against
+Win32 stubs.
 
 ## Compatibility
 

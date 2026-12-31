@@ -78,19 +78,62 @@ rustup target add x86_64-pc-windows-gnu
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-## 2. Offline Rust config used to verify these changes
+## 2. npm-hosted Rust toolchain (used to test these changes)
 
-The development sandbox for this branch is Linux with no `rustup` and no access
-to `static.rust-lang.org`, but it has access to `registry.npmjs.org`. A matching
-Rust 1.88.0 toolchain is published there as three npm packages:
+There is no Windows runner in this environment and no `rustup`/`static.rust-lang.org`
+access, so the branch was **built and tested on Linux with a Rust 1.88.0
+toolchain downloaded from npm**. The npm registry publishes official-style Rust
+component tarballs under the `@rustbin` scope; three packages give a complete
+`rustc` + `cargo` + `std`:
 
-| Component | npm package |
+| Component | npm package | npm version | Paid load |
+|---|---|---|---|
+| `rustc`, `rustdoc`, tools | `@rustbin/rustc-1.88.0-x86_64-unknown-linux-gnu` | `1.88.0` | ~125 MB |
+| `cargo` | `@rustbin/cargo-1.88.0-x86_64-unknown-linux-gnu` | `0.89.0` | ~14 MB |
+| `std` / `rustlib` | `@rustbin/rust-std-1.88.0-x86_64-unknown-linux-gnu` | `1.88.0` | ~49 MB |
+
+`cargo` is versioned `0.89.0` on npm because that is the Cargo release paired
+with Rust 1.88.0 — do not look for `cargo-1.88.0`. Tarball URLs follow
+`https://registry.npmjs.org/@rustbin/<pkg>/-/<pkg>-<version>.tgz`.
+
+### One-command verification
+
+[`scripts/verify-linux.sh`](scripts/verify-linux.sh) automates the whole setup —
+it downloads (and caches) the npm toolchain, then builds and tests the crate
+against the Win32 stubs:
+
+```bash
+scripts/verify-linux.sh
+# or reuse an existing sysroot / offline cache:
+RUSTC_SYSROOT=/path/to/sysroot scripts/verify-linux.sh
+CACHE_DIR=~/.cache/clipout-npm WORK_DIR=/tmp/clipout-verify scripts/verify-linux.sh
+```
+
+What it does, and the result on this branch:
+
+| Step | Result |
 |---|---|
-| `rustc`, `rustdoc`, tools | `@rustbin/rustc-1.88.0-x86_64-unknown-linux-gnu` |
-| `cargo` | `@rustbin/cargo-1.88.0-x86_64-unknown-linux-gnu` |
-| `std` / `rustlib` | `@rustbin/rust-std-1.88.0-x86_64-unknown-linux-gnu` |
+| build `src/main.rs` with the Win32 layer stubbed, `-D warnings` | clean, no warnings |
+| 18 unit tests (`bundle`, `paths`, `config`, `imgutil`) | 18 passed |
+| CLI smoke test: `--help`, unknown flag exits `2` | passed |
+| 2 `clipboard.rs` tests against a `winapi` stub, `-D warnings` | 2 passed |
 
-### Install into a local sysroot
+Sample output:
+
+```
+==> using cached npm toolchain: /tmp/clipout-rust-npm
+rustc 1.88.0 (6b00bc388 2025-06-23)
+==> building clipout (stubbed Win32 layer, -D warnings)
+==> running unit tests (parsers, paths, config)
+test result: ok. 18 passed; 0 failed; ...
+==> CLI smoke test
+  --help OK, unknown-flag exit code OK
+==> running clipboard tests (winapi stub, -D warnings)
+test result: ok. 2 passed; 0 failed; ...
+==> verification passed
+```
+
+### Doing it by hand
 
 ```bash
 mkdir -p /tmp/rust && cd /tmp/rust
@@ -98,11 +141,10 @@ curl -fsSL "https://registry.npmjs.org/@rustbin/rustc-1.88.0-x86_64-unknown-linu
 curl -fsSL "https://registry.npmjs.org/@rustbin/cargo-1.88.0-x86_64-unknown-linux-gnu/-/cargo-1.88.0-x86_64-unknown-linux-gnu-0.89.0.tgz" -o cargo.tgz
 curl -fsSL "https://registry.npmjs.org/@rustbin/rust-std-1.88.0-x86_64-unknown-linux-gnu/-/rust-std-1.88.0-x86_64-unknown-linux-gnu-1.88.0.tgz" -o std.tgz
 mkdir -p rustc cargo std
-tar xzf rustc.tgz -C rustc
-tar xzf cargo.tgz -C cargo
-tar xzf std.tgz   -C std
+tar xzf rustc.tgz -C rustc && tar xzf cargo.tgz -C cargo && tar xzf std.tgz -C std
 
-# The rustc package ships no libstd; merge the matching rust-std component in.
+# The rustc package ships without libstd; merge the rust-std component in,
+# otherwise rustc reports "can't find crate for std".
 cp -r std/package/rust-std-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/lib \
       rustc/package/rustc/lib/rustlib/x86_64-unknown-linux-gnu/
 
@@ -114,83 +156,56 @@ export PATH="$(dirname "$RUSTC"):$(dirname "$CARGO"):$PATH"
 "$CARGO" --version   # cargo 1.88.0 (873a06493 2025-05-10)
 ```
 
-If you invoke `rustc` directly (without Cargo), pass
-`--sysroot <path-to>/package/rustc`; otherwise `rustc` reports
-`can't find crate for std`. With Cargo, `RUSTC` and `CARGO` above are enough;
-`--sysroot` can also be supplied through `RUSTFLAGS="--sysroot=..."` if using
-a relocated sysroot.
+Pass `--sysroot "$SYSROOT"` when invoking `rustc` directly; with Cargo,
+exporting `RUSTC`/`CARGO` is sufficient.
 
-### Why stubs were needed for verification
+### Limits of this testing
+
+This toolchain type-checks and unit-tests every line of Rust in `src/`, but the
+host is Linux, so it cannot link `winapi` or exercise real clipboard I/O. The
+`winapi` bindings were validated separately against `winapi-rs` 0.3.9
+signatures (`GlobalSize`, `DragQueryFileW`, `OpenClipboard`, …). A final
+`cargo build --release` plus a manual clipboard round-trip on Windows is still
+required before release.
+
+### How the stubs work
 
 `winapi` and `std::os::windows::ffi::OsStringExt` exist only on Windows, so the
-`#![cfg(windows)]` clipboard layer cannot compile for the Linux host target.
-Compilation was verified with two scratch harnesses kept outside the repository.
+clipboard module cannot compile for a Linux host target. The harness is checked
+in under [`scripts/harness/`](scripts/harness) and consists of three files:
 
-**A. Everything except the Win32 layer** (parsers, paths, config, CLI):
+| File | Role |
+|---|---|
+| `clipboard_stub.rs` | replaces `src/clipboard.rs` for the logic harness; same public API (`snapshot`, `has_image`, `is_truncated_preview`, `TRUNCATED_PREVIEW_PREFIX`), no Win32 |
+| `atty.rs` | replaces the `atty` crate (`Stream`, `is`) used for TTY color detection |
+| `winapi_stub.rs` | `mod winapi` shim mirroring `winapi` 0.3.9 module paths and signatures, plus an `OsStringExt::from_wide` trait, so the real `clipboard.rs` compiles |
+
+The script rewrites only the copied sources, never `src/`:
 
 ```bash
-mkdir -p /tmp/check/src && cp src/*.rs /tmp/check/src/
-
-# 1. Replace the Win32 clipboard module with a stub keeping its public API.
-cat > /tmp/check/src/clipboard.rs <<'EOF'
-use std::path::PathBuf;
-pub const TRUNCATED_PREVIEW_PREFIX: &str = "This is only the first 128 bytes of the file contents";
-pub fn is_truncated_preview(text: &str) -> bool {
-    text.strip_prefix('\u{FEFF}').unwrap_or(text).starts_with(TRUNCATED_PREVIEW_PREFIX)
-}
-pub fn has_image() -> bool { false }
-pub fn snapshot() -> (String, Vec<PathBuf>) { (String::new(), Vec::new()) }
-EOF
-
-# 2. Stub the atty crate (only used for TTY color detection).
-cat > /tmp/check/src/atty.rs <<'EOF'
-#[allow(dead_code)]
-pub enum Stream { Stdout, Stderr }
-pub fn is(_s: Stream) -> bool { false }
-EOF
-
-# 3. Wire the stub into main.rs / config.rs (scratch copies only).
-sed -i 's/^mod bundle;/mod atty;\nmod bundle;/' /tmp/check/src/main.rs
-sed -i 's/^    pub fn color(&self) -> bool {/&\n        use crate::atty;/' /tmp/check/src/config.rs
-
-cd /tmp/check
-"$RUSTC" --sysroot "$SYSROOT" --edition 2021 -D warnings src/main.rs -o clipout  # binary
-"$RUSTC" --sysroot "$SYSROOT" --test --edition 2021 -D warnings src/main.rs -o tests
-./tests          # 18 tests
-./clipout --help # CLI smoke test (mode detection needs Windows)
+sed -i 's/^mod bundle;/mod atty;\nmod bundle;/'                      # logic harness main.rs
+sed -i 's/^    pub fn color(&self) -> bool {/&\n        use crate::atty;/'  # logic harness config.rs
+sed -i 's/^use winapi::/use crate::winapi::/'                          # clipboard harness
+sed -i 's|^use std::os::windows::ffi::OsStringExt;|use crate::OsStringExt;|'
 ```
 
-**B. The Win32 clipboard layer itself** (`/tmp/check_win`): copy
-`src/clipboard.rs` and replace `use winapi::...` with `use crate::winapi::...`,
-add a local `OsStringExt::from_wide` trait shim over
-`usize`-based wide strings, and provide a `winapi` stub whose signatures match
-`winapi-rs` 0.3.9:
+The `winapi` stub's signatures were checked against `winapi-rs` 0.3.9 source:
 
 ```rust
-pub type HWND = *mut c_void;  pub type HANDLE = *mut c_void;
-pub type HGLOBAL = *mut c_void; pub type HDROP = HANDLE;
-pub type UINT = u32; pub type DWORD = u32; pub type SIZE_T = usize; pub type BOOL = i32;
-pub const CF_UNICODETEXT: UINT = 13; pub const CF_HDROP: UINT = 15; pub const CF_TEXT: UINT = 1;
-extern "C" {
-    pub fn OpenClipboard(hwnd: HWND) -> BOOL;
-    pub fn CloseClipboard() -> BOOL;
-    pub fn GetClipboardData(fmt: UINT) -> HANDLE;
-    pub fn IsClipboardFormatAvailable(fmt: UINT) -> BOOL;
-    pub fn GlobalSize(h: HGLOBAL) -> SIZE_T;
-    pub fn GlobalLock(h: HGLOBAL) -> *mut c_void;
-    pub fn GlobalUnlock(h: HGLOBAL) -> BOOL;
-    pub fn DragQueryFileW(h: HDROP, i: UINT, buf: *mut u16, cch: UINT) -> UINT;
-    pub fn GetLastError() -> DWORD;
-}
+pub unsafe fn OpenClipboard(hwnd: HWND) -> BOOL;
+pub unsafe fn CloseClipboard() -> BOOL;
+pub unsafe fn GetClipboardData(fmt: UINT) -> HANDLE;
+pub unsafe fn IsClipboardFormatAvailable(fmt: UINT) -> BOOL;
+pub unsafe fn GlobalSize(h: HGLOBAL) -> SIZE_T;
+pub unsafe fn GlobalLock(h: HGLOBAL) -> *mut c_void;
+pub unsafe fn GlobalUnlock(h: HGLOBAL) -> BOOL;
+pub unsafe fn DragQueryFileW(h: HDROP, i: UINT, buf: *mut u16, cch: UINT) -> UINT;
+pub unsafe fn GetLastError() -> DWORD;
 ```
 
-Compile it with the same `rustc --test -D warnings` invocation; the
-`cf_text` decoding and truncated-preview tests run on the host.
-
-Both harnesses compile with zero warnings and pass all 20 unit tests
-(18 logic + 2 clipboard). They validate syntax, types, borrows, and all pure
-parsing/path logic. The real Win32 calls and the PowerShell bitmap shim still
-need a final `cargo build --release` on Windows.
+Because the layers are stubbed rather than compiled for Windows, treat this as
+syntax/type/logic verification — not proof that the clipboard round-trip works
+on a real machine.
 
 ## Troubleshooting
 
@@ -200,4 +215,4 @@ need a final `cargo build --release` on Windows.
 | `can't find crate for std` | Install the `rust-std` component or pass `--sysroot` to `rustc` |
 | `can't find crate for winapi` / `errhandlingapi` | Run `cargo fetch` (needs crates.io) and check the `winapi` features in `Cargo.toml` |
 | `OpenClipboard failed (Win32 error 1418)` | Another process holds the clipboard; `clipout` retries briefly, then you can retry the command |
-| Build fails on Linux | Expected — use the stub harness or build on Windows; `.cargo/config.toml` targets MSVC |
+| Build fails on Linux: `could not find windows in os` | Expected — run `scripts/verify-linux.sh`, which stubs the Win32 layer; real builds happen on Windows |
