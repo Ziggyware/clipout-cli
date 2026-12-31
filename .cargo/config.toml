@@ -1,0 +1,27 @@
+# Cargo configuration for clipout (Windows MSVC binary).
+#
+# The MSVC host toolchain is the default on Windows, so no target pin is needed.
+# Toggling it on (below) would move artifacts to
+# target\x86_64-pc-windows-msvc\release\, so it is left commented out to keep
+# the documented target\release\clipout.exe path stable.
+#
+# Override per command when needed:
+#   cargo build --release --target x86_64-pc-windows-gnu
+#   CARGO_BUILD_TARGET=x86_64-pc-windows-msvc cargo test
+
+[build]
+# target = "x86_64-pc-windows-msvc"
+# Uncomment to move build artifacts out of the repository checkout:
+# target-dir = "C:/Users/<you>/cargo-targets/clipout"
+
+[target.x86_64-pc-windows-msvc]
+# Static CRT keeps clipout a single self-contained executable with no
+# Visual C++ redistributable dependency.
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# Alternative for the GNU toolchain (MinGW-w64):
+# [target.x86_64-pc-windows-gnu]
+# rustflags = ["-C", "target-feature=+crt-static"]
+
+[term]
+verbose = false

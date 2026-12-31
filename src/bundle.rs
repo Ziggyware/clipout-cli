@@ -1,8 +1,12 @@
+//! Parsing of LLM fenced-block bundles (clipin / clipout / chat assistants).
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rec {
     pub name: String,
     pub content: String,
     pub unnamed: bool,
+    /// Decoded bytes for ` ```base64 ` blocks (images, PDFs, binary files).
+    pub binary: Option<Vec<u8>>,
 }
 
 pub fn filter_items(items: Vec<Rec>, include_unnamed: bool) -> Vec<Rec> {
@@ -83,9 +87,39 @@ fn is_valid_path_token(s: &str) -> bool {
     }
 }
 
+/// A bare filename/path line with spaces (e.g. `my folder/my file.txt`),
+/// distinguished from prose by requiring a plausible file extension and no
+/// punctuation that signals a description.
+fn is_valid_spaced_path(s: &str) -> bool {
+    if s.is_empty() || s.len() > 160 || !s.contains(char::is_whitespace) {
+        return false;
+    }
+    if s.contains("://") || s.starts_with("--") || s.ends_with(['.', '/', '\\', ' ']) {
+        return false;
+    }
+    if s.chars().any(|c| {
+        matches!(
+            c,
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' | '`' | '\'' | ';' | ',' | '!' | '[' | ']' | '(' | ')' | '{' | '}'
+        )
+    }) {
+        return false;
+    }
+    let file_part = s.rsplit(['/', '\\']).next().unwrap_or(s);
+    match file_part.rfind('.') {
+        Some(dot) if dot > 0 => {
+            let ext = &file_part[dot + 1..];
+            !ext.is_empty()
+                && ext.len() <= 12
+                && ext.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+        }
+        _ => false,
+    }
+}
+
 fn extract_filename_from_line(raw_line: &str) -> Option<String> {
     let mut cleaned = raw_line.trim();
-    if cleaned.is_empty() {
+    if cleaned.is_empty() || cleaned.starts_with("symbols:") || cleaned.starts_with("- ") {
         return None;
     }
 
@@ -128,6 +162,17 @@ fn extract_filename_from_line(raw_line: &str) -> Option<String> {
     let cleaned = marker_trim(cleaned);
     let cleaned = marker_trim(strip_number_prefix(cleaned));
 
+    if is_valid_spaced_path(cleaned) {
+        return Some(cleaned.to_string());
+    }
+    for sep in [" - ", " — ", " – ", " ("] {
+        if let Some((left, _)) = cleaned.split_once(sep) {
+            if is_valid_spaced_path(left.trim()) {
+                return Some(left.trim().to_string());
+            }
+        }
+    }
+
     if !cleaned.contains(char::is_whitespace) {
         if is_valid_path_token(cleaned) {
             return Some(cleaned.to_string());
@@ -153,33 +198,100 @@ fn extract_filename_from_line(raw_line: &str) -> Option<String> {
     None
 }
 
+/// Manifest rows, symbol indexes, headings and comments sit between the
+/// filename and the opening fence in `clipin` bundles — skip them when walking
+/// backwards to find the file's name.
+fn skip_pre_fence_line(raw: &str) -> bool {
+    let t = raw.trim();
+    t.is_empty()
+        || t.starts_with("symbols:")
+        || t.starts_with("# clipin bundle")
+        || t.starts_with("## omitted")
+        || t.starts_with("files:")
+        || t.starts_with("- ")
+        || t.starts_with("```")
+        || t.starts_with("~~~")
+}
+
 pub fn find_filename_before_block(lines: &[&str], fence_index: usize) -> Option<String> {
     let mut k = fence_index;
-    let mut non_empty_seen = 0usize;
-
     while k > 0 {
         k -= 1;
         let raw = lines[k].trim();
-
-        if raw.is_empty() {
-            if non_empty_seen > 0 {
-                break;
-            }
-            continue;
-        }
-
         if raw.starts_with("```") || raw.starts_with("~~~") {
             break;
         }
-
-        non_empty_seen += 1;
+        if skip_pre_fence_line(raw) {
+            continue;
+        }
         return extract_filename_from_line(raw);
     }
-
     None
 }
 
+/// Split a line into the leading run of `ch` and the remainder, using char
+/// counts so multi-byte custom fence characters cannot panic on slicing.
+fn split_fence_run(line: &str, ch: char) -> (usize, &str) {
+    let mut it = line.chars();
+    let mut n = 0usize;
+    for c in it.by_ref() {
+        if c == ch {
+            n += 1;
+        } else {
+            break;
+        }
+    }
+    (n, it.as_str().trim())
+}
+
+fn b64_val(c: u8) -> Option<u32> {
+    match c {
+        b'A'..=b'Z' => Some((c - b'A') as u32),
+        b'a'..=b'z' => Some((c - b'a') as u32 + 26),
+        b'0'..=b'9' => Some((c - b'0') as u32 + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+pub fn decode_base64(s: &str) -> Option<Vec<u8>> {
+    let cleaned: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Some(Vec::new());
+    }
+    if cleaned.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 4 * 3);
+    let mut i = 0usize;
+    while i < cleaned.len() {
+        let a = b64_val(cleaned[i])?;
+        let b = b64_val(cleaned[i + 1])?;
+        let c_padded = cleaned[i + 2] == b'=';
+        let d_padded = cleaned[i + 3] == b'=';
+        if (c_padded && !d_padded) || (d_padded && i + 4 != cleaned.len()) {
+            return None;
+        }
+        let c = if c_padded { 0 } else { b64_val(cleaned[i + 2])? };
+        let d = if d_padded { 0 } else { b64_val(cleaned[i + 3])? };
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push((triple >> 16) as u8);
+        if !c_padded {
+            out.push((triple >> 8) as u8);
+        }
+        if !d_padded {
+            out.push(triple as u8);
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
 pub fn parse_fence(text: &str, fence: &str) -> Vec<Rec> {
+    if fence.is_empty() {
+        return Vec::new();
+    }
     let lines: Vec<&str> = text
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
@@ -192,6 +304,8 @@ pub fn parse_fence(text: &str, fence: &str) -> Vec<Rec> {
     let mut start = 0usize;
     let mut name = String::new();
     let mut is_unnamed = false;
+    let mut is_b64 = false;
+    let mut b64_marker = false;
     let mut open_len = 0usize;
     let mut i = 0usize;
 
@@ -199,10 +313,14 @@ pub fn parse_fence(text: &str, fence: &str) -> Vec<Rec> {
         let trimmed = lines[i].trim();
 
         if !in_block && trimmed.starts_with(fence) {
+            let (run, info_str) = split_fence_run(trimmed, fence_char);
             in_block = true;
-            open_len = trimmed.chars().take_while(|&c| c == fence_char).count();
+            open_len = run;
+            is_b64 = info_str
+                .split_whitespace()
+                .next()
+                .map_or(false, |w| w.eq_ignore_ascii_case("base64"));
 
-            let info_str = trimmed[open_len..].trim();
             let info_filename = info_str
                 .split_once(':')
                 .map(|(_, rhs)| rhs.trim())
@@ -215,6 +333,7 @@ pub fn parse_fence(text: &str, fence: &str) -> Vec<Rec> {
 
             let filename = info_filename.or_else(|| find_filename_before_block(&lines, i));
             let mut n = filename.unwrap_or_default();
+            let default_ext = if is_b64 { "bin" } else { "txt" };
 
             if n.is_empty() {
                 if i + 1 < lines.len() {
@@ -234,12 +353,12 @@ pub fn parse_fence(text: &str, fence: &str) -> Vec<Rec> {
                         is_unnamed = false;
                         start = i + 2;
                     } else {
-                        n = format!("file_{}.txt", items.len());
+                        n = format!("file_{}.{}", items.len(), default_ext);
                         is_unnamed = true;
                         start = i + 1;
                     }
                 } else {
-                    n = format!("file_{}.txt", items.len());
+                    n = format!("file_{}.{}", items.len(), default_ext);
                     is_unnamed = true;
                     start = i + 1;
                 }
@@ -248,20 +367,41 @@ pub fn parse_fence(text: &str, fence: &str) -> Vec<Rec> {
                 start = i + 1;
             }
 
+            // clipin emits "base64" on its own line after the opening fence.
+            if start < lines.len() && lines[start].trim().eq_ignore_ascii_case("base64") {
+                is_b64 = true;
+                b64_marker = true;
+                start += 1;
+            }
+
             name = n;
             i += 1;
             continue;
         }
 
         if in_block {
-            let run = trimmed.chars().take_while(|&c| c == fence_char).count();
-            let is_pure_close = run > 0 && run == trimmed.chars().count() && run >= open_len;
+            let (run, rest) = split_fence_run(trimmed, fence_char);
+            let is_pure_close = run > 0 && run >= open_len && rest.is_empty();
             if is_pure_close {
-                let content = lines[start..i].join("\r\n");
+                let body = lines[start..i].join("\r\n");
+                let raw_content = if b64_marker {
+                    format!("base64\r\n{}", body)
+                } else {
+                    body.clone()
+                };
+                let (content, binary) = if is_b64 {
+                    match decode_base64(&body) {
+                        Some(bytes) => (String::new(), Some(bytes)),
+                        None => (raw_content, None),
+                    }
+                } else {
+                    (raw_content, None)
+                };
                 items.push(Rec {
                     name: name.clone(),
                     content,
                     unnamed: is_unnamed,
+                    binary,
                 });
                 in_block = false;
             }
@@ -322,5 +462,64 @@ mod tests {
         assert_eq!(forced.len(), 2);
         assert_eq!(forced[0].name, "Cargo.toml");
         assert_eq!(forced[1].name, "file_1.txt");
+    }
+
+    #[test]
+    fn parses_clipin_manifest_and_symbols_metadata() {
+        let text = concat!(
+            "# clipin bundle\n",
+            "files: 1 included, 0 omitted | 12 bytes\n",
+            "- src/main.rs (rs, 1 lines, 12 bytes, ~3 tokens, sha256:abcdef012345)\n",
+            "\n",
+            "src/main.rs\n",
+            "symbols: fn main | struct App\n",
+            "````rust\n",
+            "fn main() {}\n",
+            "````\n"
+        );
+        let items = parse(text);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "src/main.rs");
+        assert_eq!(items[0].content, "fn main() {}");
+        assert!(!items[0].unnamed);
+        assert!(items[0].binary.is_none());
+    }
+
+    #[test]
+    fn decodes_base64_blocks_as_binary() {
+        // "Hi!" => SGkh
+        let text = "logo.png\n```\nbase64\nSGkh\n```\n";
+        let items = parse(text);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "logo.png");
+        assert_eq!(items[0].binary, Some(b"Hi!".to_vec()));
+    }
+
+    #[test]
+    fn custom_fence_and_multibyte_fence_char() {
+        let text = "notes.txt\n~~~md\nhello\n~~~\n";
+        let items = parse_fence(text, "~~~");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "notes.txt");
+        assert_eq!(items[0].content, "hello");
+
+        let text = "notes.txt\n≈≈≈\nhello\n≈≈≈\n";
+        let items = parse_fence(text, "≈≈≈");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].content, "hello");
+    }
+
+    #[test]
+    fn decode_base64_rejects_bad_padding() {
+        assert_eq!(decode_base64("SGk="), Some(b"Hi".to_vec()));
+        assert_eq!(decode_base64("SGk=AAAA"), None);
+    }
+
+    #[test]
+    fn filename_with_spaces() {
+        let text = "my folder/my file.txt\n```\nhello\n```\n";
+        let items = parse(text);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "my folder/my file.txt");
     }
 }

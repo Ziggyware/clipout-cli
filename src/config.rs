@@ -1,10 +1,17 @@
 #[derive(Default, Debug)]
 pub struct Cfg {
     pub force_image: bool,
+    pub force_files: bool,
+    pub force_text: bool,
     pub as_b64: bool,
     pub as_data: bool,
     pub from_llm: bool,
     pub include_unnamed: bool,
+    pub names: bool,
+    pub preview: bool,
+    pub skip_existing: bool,
+    pub dry_run: bool,
+    pub no_color: bool,
     pub trace: bool,
     pub help: bool,
     pub fmt: Option<String>,
@@ -13,21 +20,31 @@ pub struct Cfg {
     pub diff: bool,
     pub diff_target: Option<String>,
     pub view: bool,
-    pub merge: bool,
-    pub merge_ours: bool,
-    pub merge_theirs: bool,
-    pub merge_both: bool,
+    pub unknown: Vec<String>,
+}
+
+impl Cfg {
+    pub fn color(&self) -> bool {
+        !self.no_color && atty::is(atty::Stream::Stdout)
+    }
+}
+
+fn flag_value<'a>(s: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    prefixes.iter().find_map(|p| s.strip_prefix(p))
 }
 
 pub fn parse() -> Cfg {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    parse_argv(&argv)
+}
+
+pub fn parse_argv(argv: &[String]) -> Cfg {
     let mut c = Cfg {
         fence: "```".into(),
         ..Default::default()
     };
 
-    let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0usize;
-
     while i < argv.len() {
         let a = argv[i].as_str();
         match a {
@@ -43,37 +60,76 @@ pub fn parse() -> Cfg {
             "/image" | "/i" | "--i" | "-i" | "--image" => c.force_image = true,
             "/b64" | "/b" | "--b64" | "-b" | "--b" => c.as_b64 = true,
             "/data" | "/d" | "--data" | "-d" | "--d" => c.as_data = true,
-            "/files" | "/file" | "/f" | "--files" | "--file" | "-f" | "--f" => {}
+            "/files" | "/file" | "/f" | "--files" | "--file" | "-f" | "--f" | "-files" => {
+                c.force_files = true;
+            }
+            "/text" | "--text" | "-text" | "--text-only" => c.force_text = true,
             "/llm" | "/l" | "--llm" | "--l" | "-llm" | "-l" => c.from_llm = true,
             "/unnamed" | "/u" | "--unnamed" | "--u" | "-unnamed" | "-u" | "/all" | "--all" | "-a" => {
                 c.include_unnamed = true;
             }
+            "/names" | "/n" | "--names" | "--name" | "--list" | "--n" | "-names" | "-n" => {
+                c.names = true;
+            }
+            "/preview" | "--preview" | "-preview" => c.preview = true,
             "/trace" | "/t" | "--t" | "--trace" | "-t" => c.trace = true,
             "/help" | "/h" | "/?" | "--h" | "--help" | "-h" | "-?" | "?" => c.help = true,
             "/view" | "/v" | "-view" | "--view" | "-v" | "--v" => c.view = true,
-            "/merge" | "--merge" => c.merge = true,
-            "/merge:ours" | "--merge:ours" => {
-                c.merge = true;
-                c.merge_ours = true;
+            "--skip-existing" | "--no-overwrite" | "--no-clobber" | "/skip-existing" => {
+                c.skip_existing = true;
             }
-            "/merge:theirs" | "--merge:theirs" => {
-                c.merge = true;
-                c.merge_theirs = true;
-            }
-            "/merge:both" | "--merge:both" => {
-                c.merge = true;
-                c.merge_both = true;
-            }
-            s if s.starts_with("--fmt:") => c.fmt = Some(s[6..].to_lowercase()),
-            s if s.starts_with("--fence:") => c.fence = s[8..].to_string(),
-            s if s.starts_with("--") => {}
-            s => {
-                if c.positional.is_none() {
-                    c.positional = Some(s.to_string());
+            "--dry-run" | "--what-if" | "/dry-run" => c.dry_run = true,
+            "--no-color" | "/no-color" => c.no_color = true,
+            _ => {
+                if let Some(v) = flag_value(a, &["--fmt:", "--fmt=", "/fmt:"]) {
+                    c.fmt = Some(v.to_lowercase());
+                } else if let Some(v) = flag_value(a, &["--fence:", "--fence=", "/fence:"]) {
+                    c.fence = v.to_string();
+                } else if a.starts_with("--")
+                    || a.starts_with('/')
+                    || (a.starts_with('-') && a.len() > 1)
+                {
+                    c.unknown.push(a.to_string());
+                } else if c.positional.is_none() {
+                    c.positional = Some(a.to_string());
+                } else {
+                    c.unknown.push(a.to_string());
                 }
             }
         }
         i += 1;
     }
     c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_flags_and_values() {
+        let c = parse_argv(&args(&["out\\", "--files", "--fmt=JPG", "--skip-existing"]));
+        assert!(c.force_files);
+        assert!(c.skip_existing);
+        assert_eq!(c.fmt.as_deref(), Some("jpg"));
+        assert_eq!(c.positional.as_deref(), Some("out\\"));
+        assert!(c.unknown.is_empty());
+    }
+
+    #[test]
+    fn reports_unknown_flags() {
+        let c = parse_argv(&args(&["--llmm", "--fenc:~~~"]));
+        assert_eq!(c.unknown.len(), 2);
+    }
+
+    #[test]
+    fn accepts_fence_equals_and_custom_fence() {
+        let c = parse_argv(&args(&["--llm", "--fence=~~~"]));
+        assert!(c.from_llm);
+        assert_eq!(c.fence, "~~~");
+    }
 }

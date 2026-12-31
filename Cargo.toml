@@ -1,0 +1,31 @@
+[package]
+name = "clipout"
+version = "0.3.0"
+edition = "2021"
+description = "Paste Windows clipboard contents (copied files, images, LLM bundles, text) to disk"
+license = "MIT"
+repository = "https://github.com/ziggyware/clipout-cli"
+readme = "README.md"
+rust-version = "1.63"
+
+[[bin]]
+name = "clipout"
+path = "src/main.rs"
+
+[dependencies]
+winapi = { version = "0.3", features = [
+    "winuser",
+    "winbase",
+    "minwindef",
+    "windef",
+    "shellapi",
+    "errhandlingapi",
+] }
+# atty 0.2: only used to decide whether ANSI color is safe on the console.
+atty = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = 3

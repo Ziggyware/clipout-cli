@@ -1,0 +1,301 @@
+//! Destination resolution, safe relative paths, and recursive file copying.
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Destination {
+    Dir(PathBuf),
+    File(PathBuf),
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CopyStats {
+    pub files: usize,
+    pub dirs: usize,
+    pub bytes: u64,
+    pub skipped: usize,
+    pub failures: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyResult {
+    File(u64),
+    Dir,
+    SkippedExists,
+    SkippedSelf,
+}
+
+pub fn is_dir_hint(s: &str) -> bool {
+    s.ends_with('/') || s.ends_with('\\')
+}
+
+/// A trailing separator or an existing directory means "paste into directory";
+/// a missing path without a separator is treated as a file path.
+pub fn resolve_destination(positional: Option<&str>, cwd: &Path) -> Destination {
+    match positional {
+        None => Destination::Dir(cwd.to_path_buf()),
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            let abs = if p.is_absolute() { p } else { cwd.join(p) };
+            if is_dir_hint(raw) || abs.is_dir() {
+                Destination::Dir(abs)
+            } else {
+                Destination::File(abs)
+            }
+        }
+    }
+}
+
+pub fn ensure_parent(path: &Path) {
+    if let Some(p) = path.parent() {
+        if !p.as_os_str().is_empty() && !p.is_dir() {
+            let _ = fs::create_dir_all(p);
+        }
+    }
+}
+
+fn is_reserved_name(part: &str) -> bool {
+    let upper = part.to_ascii_uppercase();
+    let stem = upper.split('.').next().unwrap_or("");
+    if matches!(stem, "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.as_bytes()[3].is_ascii_digit()
+}
+
+/// Validate a filename (possibly with subdirectories) coming from clipboard
+/// text. Returns None for absolute paths, `..` traversal, drive letters,
+/// invalid Windows characters, and reserved device names.
+pub fn safe_relative_path(name: &str) -> Option<PathBuf> {
+    let normalized = name.replace('\\', "/");
+    if normalized.is_empty() || normalized.len() > 4096 {
+        return None;
+    }
+    if normalized.starts_with('/') || normalized.contains('\0') || normalized.contains(':') {
+        return None;
+    }
+    if normalized
+        .chars()
+        .any(|c| (c as u32) < 0x20 || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return None;
+    }
+
+    let mut out = PathBuf::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return None;
+        }
+        let cleaned = part.trim_end_matches(['.', ' ']);
+        if cleaned.is_empty() || is_reserved_name(cleaned) {
+            return None;
+        }
+        out.push(cleaned);
+    }
+    Some(out)
+}
+
+/// Longest common directory prefix of a set of paths, used to keep a sensible
+/// folder layout when copying multi-directory file-drops.
+pub fn common_ancestor(paths: &[PathBuf]) -> Option<PathBuf> {
+    let first = paths.first()?;
+    let mut base: Vec<OsString> = first
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+
+    for p in &paths[1..] {
+        let mut keep = 0usize;
+        for (a, b) in base.iter().zip(p.components()) {
+            if a != b.as_os_str() {
+                break;
+            }
+            keep += 1;
+        }
+        base.truncate(keep);
+        if base.is_empty() {
+            return None;
+        }
+    }
+    if base.is_empty() {
+        None
+    } else {
+        let mut out = PathBuf::new();
+        for c in base {
+            out.push(c);
+        }
+        Some(out)
+    }
+}
+
+/// Path to display relative to `base`; falls back to the bare file name so an
+/// absolute source path can never be joined onto a destination directory.
+pub fn display_relative(path: &Path, base: Option<&Path>) -> PathBuf {
+    base.and_then(|b| path.strip_prefix(b).ok())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| {
+            PathBuf::from(path.file_name().unwrap_or_else(|| path.as_os_str()))
+        })
+}
+
+/// Resolve duplicate output paths within a single operation by adding " (2)",
+/// " (3)", ... before the extension.
+pub fn unique_dest(dir: &Path, rel: &Path, used: &mut HashSet<PathBuf>) -> PathBuf {
+    let candidate = dir.join(rel);
+    if used.insert(candidate.clone()) {
+        return candidate;
+    }
+    for n in 2..10_000 {
+        let renamed = match rel.file_name().and_then(|f| f.to_str()) {
+            Some(name) => {
+                let p = Path::new(name);
+                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+                let ext = p.extension().and_then(|s| s.to_str());
+                let file_name = match ext {
+                    Some(e) => format!("{} ({}).{}", stem, n, e),
+                    None => format!("{} ({})", stem, n),
+                };
+                match rel.parent() {
+                    Some(par) if !par.as_os_str().is_empty() => par.join(file_name),
+                    _ => PathBuf::from(file_name),
+                }
+            }
+            None => continue,
+        };
+        let c = dir.join(renamed);
+        if used.insert(c.clone()) {
+            return c;
+        }
+    }
+    candidate
+}
+
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Copy a file or directory tree, never copying a path onto itself or
+/// recursing into a destination located inside the source tree.
+pub fn copy_path(
+    src: &Path,
+    out: &Path,
+    skip_existing: bool,
+    dry_run: bool,
+    stats: &mut CopyStats,
+) -> Result<CopyResult, String> {
+    if same_file(src, out) {
+        stats.skipped += 1;
+        return Ok(CopyResult::SkippedSelf);
+    }
+    if out.exists() && skip_existing {
+        stats.skipped += 1;
+        return Ok(CopyResult::SkippedExists);
+    }
+
+    if src.is_dir() {
+        if let Ok(csrc) = fs::canonicalize(src) {
+            if let Some(parent) = out.parent() {
+                if let Ok(cpar) = fs::canonicalize(parent) {
+                    if cpar.starts_with(&csrc) {
+                        return Err("destination is inside the source directory".into());
+                    }
+                }
+            }
+        }
+        if !dry_run {
+            fs::create_dir_all(out).map_err(|e| format!("create directory: {}", e))?;
+        }
+        stats.dirs += 1;
+        let entries = fs::read_dir(src).map_err(|e| format!("read directory: {}", e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("read directory entry: {}", e))?;
+            copy_path(
+                &entry.path(),
+                &out.join(entry.file_name()),
+                skip_existing,
+                dry_run,
+                stats,
+            )?;
+        }
+        Ok(CopyResult::Dir)
+    } else {
+        let bytes = if dry_run {
+            fs::metadata(src).map(|m| m.len()).unwrap_or(0)
+        } else {
+            fs::copy(src, out).map_err(|e| format!("copy: {}", e))?
+        };
+        stats.files += 1;
+        stats.bytes += bytes;
+        Ok(CopyResult::File(bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_relative_path_accepts_normal_paths() {
+        assert_eq!(safe_relative_path("src/main.rs"), Some(PathBuf::from("src/main.rs")));
+        assert_eq!(safe_relative_path("dir\\sub\\file.txt"), Some(PathBuf::from("dir/sub/file.txt")));
+        assert_eq!(safe_relative_path(".gitignore"), Some(PathBuf::from(".gitignore")));
+    }
+
+    #[test]
+    fn safe_relative_path_rejects_traversal_and_device_names() {
+        assert_eq!(safe_relative_path("../secret.txt"), None);
+        assert_eq!(safe_relative_path("..\\secret.txt"), None);
+        assert_eq!(safe_relative_path("a/../b.txt"), None);
+        assert_eq!(safe_relative_path("/etc/passwd"), None);
+        assert_eq!(safe_relative_path("C:\\Windows\\win.ini"), None);
+        assert_eq!(safe_relative_path("CON"), None);
+        assert_eq!(safe_relative_path("src/NUL.txt"), None);
+        assert_eq!(safe_relative_path("a:b.txt"), None);
+    }
+
+    #[test]
+    fn common_ancestor_handles_different_folders() {
+        let a = PathBuf::from("work").join("proj").join("src").join("main.rs");
+        let b = PathBuf::from("work").join("proj").join("README.md");
+        let c = PathBuf::from("work").join("other").join("notes.txt");
+        assert_eq!(common_ancestor(&[a.clone(), b.clone()]), Some(PathBuf::from("work").join("proj")));
+        assert_eq!(common_ancestor(&[a, c]), Some(PathBuf::from("work")));
+    }
+
+    #[test]
+    fn unique_dest_disambiguates_duplicates() {
+        let mut used = HashSet::new();
+        let dir = PathBuf::from("out");
+        let rel = PathBuf::from("a.txt");
+        assert_eq!(unique_dest(&dir, &rel, &mut used), PathBuf::from("out/a.txt"));
+        assert_eq!(unique_dest(&dir, &rel, &mut used), PathBuf::from("out/a (2).txt"));
+        assert_eq!(unique_dest(&dir, &rel, &mut used), PathBuf::from("out/a (3).txt"));
+    }
+
+    #[test]
+    fn destination_respects_trailing_separator() {
+        let cwd = PathBuf::from("work");
+        let expected = cwd.join("out").to_string_lossy().into_owned();
+        for hint in &["out/", "out\\"] {
+            match resolve_destination(Some(hint), &cwd) {
+                Destination::Dir(d) => {
+                    assert_eq!(d.to_string_lossy().trim_end_matches(['/', '\\']), expected);
+                }
+                other => panic!("expected directory for {:?}, got {:?}", hint, other),
+            }
+        }
+        assert_eq!(
+            resolve_destination(Some("notes.txt"), &cwd),
+            Destination::File(cwd.join("notes.txt"))
+        );
+    }
+}
