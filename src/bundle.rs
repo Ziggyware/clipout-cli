@@ -42,6 +42,45 @@ fn strip_number_prefix(s: &str) -> &str {
     out
 }
 
+/// Common files that legitimately have no extension. `clipin` writes the bare
+/// file name on its own line before the fence (`LICENSE` + "```txt"), so these
+/// must be recognised as names rather than treated as prose.
+const EXTENSIONLESS_NAMES: &[&str] = &[
+    "license", "licence", "licenses", "copying", "copyright", "notice", "readme",
+    "changelog", "changes", "history", "authors", "contributors", "maintainers",
+    "install", "version", "todo", "dockerfile", "makefile", "jenkinsfile",
+    "gemfile", "rakefile", "procfile", "vagrantfile", "justfile", "brewfile",
+    "cmakelists", "build", "workspace", "codeowners", "editorconfig", "nvmrc",
+    "gitignore", "gitattributes", "gitmodules", "npmignore", "dockerignore",
+    "env", "flaskenv", "htaccess",
+];
+
+/// True for a bare token that is a plausible extensionless file name: either one
+/// of the well-known names above, or an all-caps token such as `LICENSE`,
+/// `NOTICE`, `COPYING` or `THIRD-PARTY-NOTICES`.
+fn is_extensionless_filename(part: &str) -> bool {
+    if part.is_empty() || part.len() > 64 {
+        return false;
+    }
+    if !part
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return false;
+    }
+    let lower = part.to_ascii_lowercase();
+    if EXTENSIONLESS_NAMES.contains(&lower.as_str()) {
+        return true;
+    }
+    // Upper-case shouty names (LICENSE, NOTICE, THIRD-PARTY-NOTICES); require at
+    // least one letter so bare counts/numbers are not treated as file names.
+    part.len() >= 3
+        && part.chars().any(|c| c.is_ascii_uppercase())
+        && part
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+}
+
 fn is_valid_path_token(s: &str) -> bool {
     if s.is_empty() || s.len() > 160 || s.contains(char::is_whitespace) {
         return false;
@@ -80,10 +119,11 @@ fn is_valid_path_token(s: &str) -> bool {
         }
         true
     } else {
-        has_sep
-            && file_part
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        is_extensionless_filename(file_part)
+            || (has_sep
+                && file_part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
     }
 }
 
@@ -113,7 +153,11 @@ fn is_valid_spaced_path(s: &str) -> bool {
                 && ext.len() <= 12
                 && ext.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
         }
-        _ => false,
+        _ => {
+            let has_sep = s.contains('/') || s.contains('\\');
+            let prefix = &s[..s.len() - file_part.len()];
+            has_sep && !prefix.trim().is_empty() && is_extensionless_filename(file_part)
+        }
     }
 }
 
@@ -513,6 +557,46 @@ mod tests {
     fn decode_base64_rejects_bad_padding() {
         assert_eq!(decode_base64("SGk="), Some(b"Hi".to_vec()));
         assert_eq!(decode_base64("SGk=AAAA"), None);
+    }
+
+    #[test]
+    fn parses_extensionless_filenames() {
+        // What `clipin LICENSE` puts on the clipboard: the bare name, then a fence.
+        let text = "# clipin bundle\nfiles: 1 included, 0 omitted | 42 bytes | ~9 tokens\n\nLICENSE\n```txt\nMIT License\n\nCopyright (c) 2026\n```\n";
+        let items = parse(text);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "LICENSE");
+        assert!(items[0].content.contains("MIT License"));
+
+        for name in ["NOTICE", "COPYING", "README", "Makefile", "Dockerfile", "THIRD-PARTY-NOTICES"] {
+            let bundle = format!("{}\n```\ncontent\n```\n", name);
+            let items = parse(&bundle);
+            assert_eq!(items.len(), 1, "missing item for {}", name);
+            assert_eq!(items[0].name, name);
+            assert!(!items[0].unnamed, "{} should be a named file", name);
+        }
+    }
+
+    #[test]
+    fn parses_extensionless_filename_inside_a_folder() {
+        let text = "my folder/LICENSE\n```\nMIT\n```\n";
+        let items = parse(text);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "my folder/LICENSE");
+    }
+
+    #[test]
+    fn prose_before_a_fence_is_not_a_filename() {
+        for line in ["Here is the code:", "Some notes about this", "the end", "42"] {
+            let text = format!("{}\n```\nbody\n```\n", line);
+            let items = parse(&text);
+            assert!(
+                items.is_empty() || items[0].unnamed,
+                "{:?} should not be treated as a file name (got {:?})",
+                line,
+                items.first().map(|i| i.name.clone())
+            );
+        }
     }
 
     #[test]
