@@ -122,31 +122,75 @@ a relocated sysroot.
 
 ### Why stubs were needed for verification
 
-`winapi` and `std::os::windows::ffi::OsStringExt` only exist on Windows, so
-`#![cfg(windows)]` code cannot be compiled against the Linux host target.
-Compilation was verified with two scratch harnesses (outside the repository):
+`winapi` and `std::os::windows::ffi::OsStringExt` exist only on Windows, so the
+`#![cfg(windows)]` clipboard layer cannot compile for the Linux host target.
+Compilation was verified with two scratch harnesses kept outside the repository.
 
-1. **All modules except `clipboard.rs`** — copy `src/*.rs` into a scratch
-   crate, replace `src/clipboard.rs` with a stub exposing the same public API
-   (`snapshot()`, `has_image()`, `is_truncated_preview()`,
-   `TRUNCATED_PREVIEW_PREFIX`), add a stub `atty` module
-   (`enum Stream { Stdout }`, `fn is(Stream) -> bool`), then run:
-   ```bash
-   "$RUSTC" --sysroot "$SYSROOT" --test --edition 2021 -D warnings src/main.rs -o tests
-   ./tests
-   ```
-2. **`clipboard.rs` itself** — copy `src/clipboard.rs` into a second scratch
-   crate with `use crate::winapi::...`, a local `OsStringExt::from_wide`
-   trait shim, and a `winapi` stub whose signatures match `winapi-rs` 0.3.9:
-   `GetLastError`, `DragQueryFileW`, `GlobalLock`/`GlobalUnlock`/`GlobalSize`,
-   `OpenClipboard`/`CloseClipboard`/`GetClipboardData`/
-   `IsClipboardFormatAvailable`. Compile with the same `rustc --test -D warnings`
-   invocation.
+**A. Everything except the Win32 layer** (parsers, paths, config, CLI):
 
-Both harnesses compile with zero warnings and pass all 20 unit tests. This
-validates Rust syntax, types, borrows, and pure parsing/path logic; the actual
-Win32 calls and PowerShell image shim still require a final
-`cargo build --release` on Windows.
+```bash
+mkdir -p /tmp/check/src && cp src/*.rs /tmp/check/src/
+
+# 1. Replace the Win32 clipboard module with a stub keeping its public API.
+cat > /tmp/check/src/clipboard.rs <<'EOF'
+use std::path::PathBuf;
+pub const TRUNCATED_PREVIEW_PREFIX: &str = "This is only the first 128 bytes of the file contents";
+pub fn is_truncated_preview(text: &str) -> bool {
+    text.strip_prefix('\u{FEFF}').unwrap_or(text).starts_with(TRUNCATED_PREVIEW_PREFIX)
+}
+pub fn has_image() -> bool { false }
+pub fn snapshot() -> (String, Vec<PathBuf>) { (String::new(), Vec::new()) }
+EOF
+
+# 2. Stub the atty crate (only used for TTY color detection).
+cat > /tmp/check/src/atty.rs <<'EOF'
+#[allow(dead_code)]
+pub enum Stream { Stdout, Stderr }
+pub fn is(_s: Stream) -> bool { false }
+EOF
+
+# 3. Wire the stub into main.rs / config.rs (scratch copies only).
+sed -i 's/^mod bundle;/mod atty;\nmod bundle;/' /tmp/check/src/main.rs
+sed -i 's/^    pub fn color(&self) -> bool {/&\n        use crate::atty;/' /tmp/check/src/config.rs
+
+cd /tmp/check
+"$RUSTC" --sysroot "$SYSROOT" --edition 2021 -D warnings src/main.rs -o clipout  # binary
+"$RUSTC" --sysroot "$SYSROOT" --test --edition 2021 -D warnings src/main.rs -o tests
+./tests          # 18 tests
+./clipout --help # CLI smoke test (mode detection needs Windows)
+```
+
+**B. The Win32 clipboard layer itself** (`/tmp/check_win`): copy
+`src/clipboard.rs` and replace `use winapi::...` with `use crate::winapi::...`,
+add a local `OsStringExt::from_wide` trait shim over
+`usize`-based wide strings, and provide a `winapi` stub whose signatures match
+`winapi-rs` 0.3.9:
+
+```rust
+pub type HWND = *mut c_void;  pub type HANDLE = *mut c_void;
+pub type HGLOBAL = *mut c_void; pub type HDROP = HANDLE;
+pub type UINT = u32; pub type DWORD = u32; pub type SIZE_T = usize; pub type BOOL = i32;
+pub const CF_UNICODETEXT: UINT = 13; pub const CF_HDROP: UINT = 15; pub const CF_TEXT: UINT = 1;
+extern "C" {
+    pub fn OpenClipboard(hwnd: HWND) -> BOOL;
+    pub fn CloseClipboard() -> BOOL;
+    pub fn GetClipboardData(fmt: UINT) -> HANDLE;
+    pub fn IsClipboardFormatAvailable(fmt: UINT) -> BOOL;
+    pub fn GlobalSize(h: HGLOBAL) -> SIZE_T;
+    pub fn GlobalLock(h: HGLOBAL) -> *mut c_void;
+    pub fn GlobalUnlock(h: HGLOBAL) -> BOOL;
+    pub fn DragQueryFileW(h: HDROP, i: UINT, buf: *mut u16, cch: UINT) -> UINT;
+    pub fn GetLastError() -> DWORD;
+}
+```
+
+Compile it with the same `rustc --test -D warnings` invocation; the
+`cf_text` decoding and truncated-preview tests run on the host.
+
+Both harnesses compile with zero warnings and pass all 20 unit tests
+(18 logic + 2 clipboard). They validate syntax, types, borrows, and all pure
+parsing/path logic. The real Win32 calls and the PowerShell bitmap shim still
+need a final `cargo build --release` on Windows.
 
 ## Troubleshooting
 
