@@ -33,6 +33,19 @@ fn flag_value<'a>(s: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     prefixes.iter().find_map(|p| s.strip_prefix(p))
 }
 
+/// True for a token that is a switch rather than a path. On Windows a `/diff`
+/// style flag looks like a POSIX absolute path, so a `/`-prefixed token is only
+/// a switch when it has no further separators (`/i`, `/diff`, `/fmt:jpg`).
+fn looks_like_switch(s: &str) -> bool {
+    if s.starts_with("--") {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix('/') {
+        return !rest.contains('/') && !rest.contains('\\');
+    }
+    s.starts_with('-') && s.len() > 1
+}
+
 pub fn parse() -> Cfg {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     parse_argv(&argv)
@@ -51,7 +64,7 @@ pub fn parse_argv(argv: &[String]) -> Cfg {
             "/diff" | "--diff" => {
                 c.diff = true;
                 if let Some(target) = argv.get(i + 1) {
-                    if !target.starts_with('-') && !target.starts_with('/') {
+                    if !looks_like_switch(target) {
                         c.diff_target = Some(target.clone());
                         i += 1;
                     }
@@ -150,6 +163,21 @@ mod tests {
         let c = parse_argv(&args(&["out\\", "extra.txt"]));
         assert_eq!(c.positional.as_deref(), Some("out\\"));
         assert_eq!(c.unknown, vec!["extra.txt".to_string()]);
+    }
+
+    #[test]
+    fn diff_accepts_absolute_and_relative_targets() {
+        let c = parse_argv(&args(&["/diff", "/tmp/repo"]));
+        assert!(c.diff);
+        assert_eq!(c.diff_target.as_deref(), Some("/tmp/repo"));
+
+        let c = parse_argv(&args(&["/diff", "C:\\dev\\repo"]));
+        assert_eq!(c.diff_target.as_deref(), Some("C:\\dev\\repo"));
+
+        let c = parse_argv(&args(&["/diff", "/i"]));
+        assert!(c.diff);
+        assert_eq!(c.diff_target, None, "/i is a switch, not a target");
+        assert!(c.force_image);
     }
 
     #[test]
