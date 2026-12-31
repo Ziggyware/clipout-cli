@@ -1,6 +1,6 @@
 [package]
 name = "clipout"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2021"
 description = "Paste Windows clipboard contents (copied files, images, LLM bundles, text) to disk"
 license = "MIT"

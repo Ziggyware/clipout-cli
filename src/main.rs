@@ -27,6 +27,17 @@ mod paths;
 use config::Cfg;
 use paths::Destination;
 
+/// `println!` panics when stdout is closed early (e.g. `clipout --names | head`).
+/// This variant ignores write errors so piping works like any other CLI tool.
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let stdout = std::io::stdout();
+        let mut lock = stdout.lock();
+        let _ = writeln!(lock, $($arg)*);
+    }};
+}
+
 fn add_commas(n: i64) -> String {
     let neg = n < 0;
     let s = n.unsigned_abs().to_string();
@@ -65,7 +76,7 @@ fn help_text(color: bool) -> String {
     {f}--t --trace{r}         Verbose diagnostics + written-file summary
     {f}--i --image{r}         Treat clipboard as an image
     {f}--view{r}              View full clipboard text
-    {f}--names --list{r}      List file names on the clipboard (file-drop or LLM bundle)
+    {f}--names --list{r}      List clipboard file names + relative paths, one per line
     {f}--preview{r}           Preview files in an LLM bundle (names, sizes, first lines)
     {f}--b64{r}               Write clipboard image as a Base64 text file
     {f}--data{r}              Write clipboard image as an HTML Base64 data URI file
@@ -82,7 +93,7 @@ fn help_text(color: bool) -> String {
 
   {d}EXAMPLES{r}
     clipout                    # Show the clipboard (files, bundle, image, or text)
-    clipout --names            # Just show the file names on the clipboard
+    clipout --names            # Relative paths of clipboard files, one per line
     clipout --preview          # Show files inside an LLM clipboard bundle
     clipout .\\out\\             # Paste copied files into .\\out\\ (subfolders recreated)
     clipout --files --dry-run  # Preview a file-drop paste
@@ -117,7 +128,9 @@ fn preview_llm_items(cfg: &Cfg, items: &[bundle::Rec]) {
 
     let stdout = io::stdout();
     let mut out = stdout.lock();
-    writeln!(out).unwrap();
+    if writeln!(out).is_err() {
+        return;
+    }
 
     for it in items {
         let (file_color, tag) = if it.unnamed {
@@ -137,7 +150,7 @@ fn preview_llm_items(cfg: &Cfg, items: &[bundle::Rec]) {
             it.content.lines().count()
         };
 
-        writeln!(
+        let header = writeln!(
             out,
             "{}{}{}{} {}{} {}bytes{} {}{} {}lines{}",
             file_color,
@@ -152,19 +165,23 @@ fn preview_llm_items(cfg: &Cfg, items: &[bundle::Rec]) {
             add_commas(lines as i64),
             dim_desc,
             reset
-        )
-        .unwrap();
+        );
+        if header.is_err() {
+            return;
+        }
 
         if let Some(b) = &it.binary {
-            writeln!(
+            let note = writeln!(
                 out,
                 "  {}{}<binary: {} bytes>{}",
                 line,
                 dim,
                 add_commas(b.len() as i64),
                 reset
-            )
-            .unwrap();
+            );
+            if note.is_err() {
+                return;
+            }
         } else {
             let lines: Vec<&str> = it
                 .content
@@ -177,82 +194,79 @@ fn preview_llm_items(cfg: &Cfg, items: &[bundle::Rec]) {
                     s = s.chars().take(MAX_CHARS).collect();
                     s.push('…');
                 }
-                writeln!(out, "  {}{}{}", line, s, reset).unwrap();
+                if writeln!(out, "  {}{}{}", line, s, reset).is_err() {
+                    return;
+                }
             }
         }
-        writeln!(out).unwrap();
+        if writeln!(out).is_err() {
+            return;
+        }
     }
 }
 
-/// Show the names of files on the clipboard, from either CF_HDROP or an LLM
-/// fenced bundle (or both, deduplicated).
-fn print_clipboard_names(cfg: &Cfg, text: &str, files: &[PathBuf]) -> i32 {
-    let (cyan, dim, reset) = color_pair(cfg);
-    let mut shown: HashSet<String> = HashSet::new();
-    let mut count = 0usize;
+/// Names for `--names`: the relative path (when known) and file name of every
+/// file on the clipboard, deduplicated, in clipboard order. No sizes, headers,
+/// colors or synthetic `file_?.txt` names — this is meant to be piped.
+fn clipboard_name_list(cfg: &Cfg, text: &str, files: &[PathBuf]) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut names: Vec<String> = Vec::new();
+    let push = |display: &str, keys: &[String], seen: &mut HashSet<String>, names: &mut Vec<String>| {
+        if keys.iter().any(|k| seen.contains(k)) {
+            return;
+        }
+        for k in keys {
+            seen.insert(k.clone());
+        }
+        names.push(display.to_string());
+    };
 
     if !cfg.from_llm && !files.is_empty() {
         let base = paths::common_ancestor(files);
-        println!("{}Clipboard file names ({}):{}", cyan, files.len(), reset);
         for f in files {
             let rel = paths::display_relative(f, base.as_deref());
-            let bytes = fs::metadata(f).map(|m| m.len()).unwrap_or(0);
-            println!(
-                "  {}{}{} {}({} bytes){}",
-                cyan,
-                rel.display(),
-                reset,
-                dim,
-                add_commas(bytes as i64),
-                reset
-            );
-            shown.insert(rel.to_string_lossy().replace('\\', "/"));
+            let display = rel.display().to_string();
+            let mut keys = vec![display.replace('\\', "/")];
             if let Some(name) = f.file_name() {
-                shown.insert(name.to_string_lossy().into_owned());
+                keys.push(name.to_string_lossy().into_owned());
             }
-            count += 1;
+            push(&display, &keys, &mut seen, &mut names);
         }
     }
 
-    let raw = bundle::parse_fence(text, &cfg.fence);
-    let items = bundle::filter_items(raw, true);
-    let extra: Vec<bundle::Rec> = items
-        .into_iter()
-        .filter(|it| !shown.contains(&it.name.replace('\\', "/")))
-        .collect();
-
-    if !extra.is_empty() {
-        if count > 0 {
-            println!();
+    for it in bundle::filter_items(bundle::parse_fence(text, &cfg.fence), true) {
+        // Untitled fenced blocks have generated names (file_0.txt); they are not
+        // file names that exist anywhere, so they are not listed.
+        if it.unnamed {
+            continue;
         }
-        println!("{}LLM bundle file names ({}):{}", cyan, extra.len(), reset);
-        for it in extra {
-            let bytes = it
-                .binary
-                .as_ref()
-                .map(|b| b.len())
-                .unwrap_or_else(|| it.content.len());
-            let tag = if it.unnamed { " [unnamed]" } else { "" };
-            println!(
-                "  {}{}{}{} {}({} bytes){}",
-                cyan, it.name, tag, reset, dim, add_commas(bytes as i64), reset
-            );
-            count += 1;
+        let display = it.name.replace('\\', "/");
+        let mut keys = vec![display.clone()];
+        if let Some(base) = display.rsplit('/').next() {
+            keys.push(base.to_string());
         }
+        push(&display, &keys, &mut seen, &mut names);
     }
 
-    if count == 0 {
+    names
+}
+
+fn print_clipboard_names(cfg: &Cfg, text: &str, files: &[PathBuf]) -> i32 {
+    let names = clipboard_name_list(cfg, text, files);
+    if names.is_empty() {
+        // Keep stdout clean for piping; explain on stderr instead.
         if clipboard::has_image() {
-            println!("Clipboard contains an image (no file names).");
+            eprintln!("clipout: --names: clipboard contains an image, not files.");
         } else if !text.trim().is_empty() {
-            println!(
-                "Clipboard contains plain text ({} bytes, {} lines) — no file names.",
-                add_commas(text.len() as i64),
-                add_commas(text.lines().count() as i64)
-            );
+            eprintln!("clipout: --names: clipboard contains plain text, not files.");
         } else {
-            println!("Clipboard is empty.");
+            eprintln!("clipout: --names: clipboard is empty.");
         }
+        return 0;
+    }
+    let mut out = io::stdout().lock();
+    for name in names {
+        let _ = writeln!(out, "{}", name);
     }
     0
 }
@@ -442,7 +456,7 @@ fn do_file_drop(cfg: &Cfg, files: &[PathBuf], dest: &Destination) -> i32 {
     let mut stats = paths::CopyStats::default();
     let prefix = if cfg.dry_run { "[dry-run] " } else { "" };
     let (cyan, dim, reset) = color_pair(cfg);
-    println!(
+    outln!(
         "{}{} {} item(s) from the clipboard into {}{}",
         dim,
         if cfg.dry_run { "Would paste" } else { "Pasting" },
@@ -457,19 +471,19 @@ fn do_file_drop(cfg: &Cfg, files: &[PathBuf], dest: &Destination) -> i32 {
         let shown = out.strip_prefix(&dest_dir).unwrap_or(&out);
         match paths::copy_path(src, &out, cfg.skip_existing, cfg.dry_run, &mut stats) {
             Ok(paths::CopyResult::File(bytes)) => {
-                println!(
+                outln!(
                     "{}{}{}{} {}({} bytes){}",
                     prefix, cyan, shown.display(), reset, dim, add_commas(bytes as i64), reset
                 );
             }
             Ok(paths::CopyResult::Dir) => {
-                println!("{}{}{}{}/", prefix, cyan, shown.display(), reset);
+                outln!("{}{}{}{}/", prefix, cyan, shown.display(), reset);
             }
             Ok(paths::CopyResult::SkippedExists) => {
-                println!("skipped (exists): {}", shown.display());
+                outln!("skipped (exists): {}", shown.display());
             }
             Ok(paths::CopyResult::SkippedSelf) => {
-                println!("skipped (same file): {}", shown.display());
+                outln!("skipped (same file): {}", shown.display());
             }
             Err(e) => {
                 // Name both sides: the old message showed only the source, which
@@ -486,7 +500,7 @@ fn do_file_drop(cfg: &Cfg, files: &[PathBuf], dest: &Destination) -> i32 {
     }
 
     let verb = if cfg.dry_run { "Would copy" } else { "Copied" };
-    println!(
+    outln!(
         "{}{} {} file(s), {} dir(s), {} bytes ({} skipped){}",
         dim,
         verb,
@@ -532,12 +546,12 @@ fn do_llm_extract(cfg: &Cfg, items: &[bundle::Rec], dest: &Destination) -> i32 {
         };
         let out = paths::unique_dest(&base_dir, &rel, &mut used);
         if cfg.skip_existing && out.exists() {
-            println!("skipped (exists): {}", out.display());
+            outln!("skipped (exists): {}", out.display());
             skipped += 1;
             continue;
         }
         if cfg.dry_run {
-            println!("[dry-run] {}", out.display());
+            outln!("[dry-run] {}", out.display());
             continue;
         }
         let res = match &it.binary {
@@ -546,7 +560,7 @@ fn do_llm_extract(cfg: &Cfg, items: &[bundle::Rec], dest: &Destination) -> i32 {
         };
         match res {
             Ok(()) => {
-                println!("{}", out.display());
+                outln!("{}", out.display());
                 written.push(out);
             }
             Err(e) => {
@@ -561,7 +575,7 @@ fn do_llm_extract(cfg: &Cfg, items: &[bundle::Rec], dest: &Destination) -> i32 {
     } else {
         "file(s) written"
     };
-    println!(
+    outln!(
         "{}{} {} ({} skipped){}",
         dim,
         verb,
@@ -602,7 +616,7 @@ fn do_image(cfg: &Cfg, dest: &Destination) -> i32 {
         }
     };
     if cfg.skip_existing && path.exists() {
-        println!("skipped (exists): {}", path.display());
+        outln!("skipped (exists): {}", path.display());
         return 0;
     }
 
@@ -615,13 +629,13 @@ fn do_image(cfg: &Cfg, dest: &Destination) -> i32 {
     };
     let (ps_fmt, mime, ext) = imgutil::resolve_format(&path.to_string_lossy(), cfg.fmt.as_deref());
     if cfg.dry_run {
-        println!("[dry-run] Image ({}) -> {}", ext.to_uppercase(), path.display());
+        outln!("[dry-run] Image ({}) -> {}", ext.to_uppercase(), path.display());
         return 0;
     }
     paths::ensure_parent(&path);
     match shim_clipboard_image(mode, &path.to_string_lossy(), ps_fmt, &mime) {
         Ok(()) => {
-            println!("Image written ({}) {}", ext.to_uppercase(), path.display());
+            outln!("Image written ({}) {}", ext.to_uppercase(), path.display());
             0
         }
         Err(e) => {
@@ -642,16 +656,16 @@ fn do_text(cfg: &Cfg, text: &str, dest: &Destination, truncated: bool) -> i32 {
                 return 1;
             }
             if cfg.skip_existing && f.exists() {
-                println!("skipped (exists): {}", f.display());
+                outln!("skipped (exists): {}", f.display());
                 return 0;
             }
             if cfg.dry_run {
-                println!("[dry-run] Text -> {}", f.display());
+                outln!("[dry-run] Text -> {}", f.display());
                 return 0;
             }
             match write_text(f, text) {
                 Ok(()) => {
-                    println!("Text written {}", f.display());
+                    outln!("Text written {}", f.display());
                     0
                 }
                 Err(e) => {
@@ -664,10 +678,10 @@ fn do_text(cfg: &Cfg, text: &str, dest: &Destination, truncated: bool) -> i32 {
             // Historical contract: text with a directory destination is echoed
             // to the console instead of being written to an implicit file name.
             if cfg.dry_run {
-                println!("[dry-run] Text -> console ({} bytes)", text.len());
+                outln!("[dry-run] Text -> console ({} bytes)", text.len());
                 return 0;
             }
-            println!("\n{}\n", text);
+            outln!("\n{}\n", text);
             0
         }
     }
@@ -684,7 +698,7 @@ fn do_show(cfg: &Cfg, text: &str, files: &[PathBuf], has_img: bool, items: &[bun
 
     if !files.is_empty() {
         let base = paths::common_ancestor(files);
-        println!(
+        outln!(
             "{}{} copied file(s) on the clipboard:{}",
             cyan,
             files.len(),
@@ -699,7 +713,7 @@ fn do_show(cfg: &Cfg, text: &str, files: &[PathBuf], has_img: bool, items: &[bun
             } else {
                 format!("{} bytes", add_commas(size as i64))
             };
-            println!(
+            outln!(
                 "  {}{}{} {}({}){}",
                 cyan,
                 rel.display(),
@@ -711,13 +725,13 @@ fn do_show(cfg: &Cfg, text: &str, files: &[PathBuf], has_img: bool, items: &[bun
         }
         shown = true;
         if !items.is_empty() {
-            println!();
+            outln!();
         }
     }
 
     if !items.is_empty() {
         if files.is_empty() {
-            println!(
+            outln!(
                 "{}LLM bundle on the clipboard ({} file(s)):{}",
                 cyan,
                 items.len(),
@@ -728,20 +742,20 @@ fn do_show(cfg: &Cfg, text: &str, files: &[PathBuf], has_img: bool, items: &[bun
         shown = true;
     } else if files.is_empty() && !text.trim().is_empty() {
         if truncated {
-            println!(
+            outln!(
                 "{}clipboard holds only a truncated 128-byte preview — no files were attached.{}",
                 dim, reset
             );
         }
-        println!("{}", text);
+        outln!("{}", text);
         shown = true;
     }
 
     if has_img {
         if shown {
-            println!("{}clipboard also contains an image.{}", dim, reset);
+            outln!("{}clipboard also contains an image.{}", dim, reset);
         } else {
-            println!("{}clipboard contains an image (no text or files).{}", dim, reset);
+            outln!("{}clipboard contains an image (no text or files).{}", dim, reset);
             shown = true;
         }
     }
@@ -752,21 +766,21 @@ fn do_show(cfg: &Cfg, text: &str, files: &[PathBuf], has_img: bool, items: &[bun
     }
 
     // Non-destructive hints for the next step.
-    println!();
+    outln!();
     if !files.is_empty() {
-        println!(
+        outln!(
             "{}nothing was written.{}  Paste these files with {}clipout .\\{} (add --dry-run to preview).",
             dim, reset, cyan, reset
         );
     }
     if !items.is_empty() {
-        println!(
+        outln!(
             "{}nothing was written.{}  Extract this bundle with {}clipout --llm{} (or {}clipout --names{} to just list it).",
             dim, reset, cyan, reset, cyan, reset
         );
     }
     if has_img {
-        println!(
+        outln!(
             "{}nothing was written.{}  Save the image with {}clipout clipboard.png{}.",
             dim, reset, cyan, reset
         );
@@ -837,7 +851,7 @@ fn do_diff(cfg: &Cfg, text: &str, files: &[PathBuf]) -> i32 {
             None => it.content.clone(),
         };
         if idx > 0 {
-            println!();
+            outln!();
         }
         diff::unified_diff(cfg, &rel.to_string_lossy(), it.unnamed, &clip, &disk_path, 100);
         diffed += 1;
@@ -897,13 +911,13 @@ fn run() -> i32 {
     }
     if cfg.view {
         if !text.trim().is_empty() {
-            println!("{}", text);
+            outln!("{}", text);
         } else if !files.is_empty() {
             return print_clipboard_names(&cfg, &text, &files);
         } else if has_img {
-            println!("(clipboard image — no text)");
+            outln!("(clipboard image — no text)");
         } else {
-            println!("(clipboard is empty)");
+            outln!("(clipboard is empty)");
         }
         return 0;
     }
@@ -951,7 +965,7 @@ fn run() -> i32 {
             return 1;
         }
         if matches!(dest, Destination::Dir(_)) {
-            println!(
+            outln!(
                 "{}Extracting {} file(s) from the LLM bundle into {}{}",
                 color_pair(&cfg).1,
                 items.len(),
@@ -997,4 +1011,38 @@ fn run() -> i32 {
 
 fn main() {
     process::exit(run());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use config::parse_argv;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn names_list_is_paths_only_without_sizes() {
+        let cfg = parse_argv(&args(&["--names"]));
+        let files = vec![
+            PathBuf::from("/repo/src/main.rs"),
+            PathBuf::from("/repo/LICENSE"),
+        ];
+        let bundle = "src/main.rs\n```rust\nfn main() {}\n```\n\ndocs/guide.md\n```md\n# hi\n```\n";
+        let names = clipboard_name_list(&cfg, bundle, &files);
+        assert_eq!(names, vec!["src/main.rs", "LICENSE", "docs/guide.md"]);
+        // Nothing but the path itself: no byte counts, no headers, no markers.
+        for n in &names {
+            assert!(!n.contains("bytes"), "unexpected annotation in {:?}", n);
+            assert!(!n.contains('('), "unexpected annotation in {:?}", n);
+        }
+    }
+
+    #[test]
+    fn names_list_skips_untitled_blocks() {
+        let cfg = parse_argv(&args(&["--names"]));
+        let names = clipboard_name_list(&cfg, "```\nnot a file\n```\n", &[]);
+        assert!(names.is_empty(), "untitled block should not be listed: {:?}", names);
+    }
 }

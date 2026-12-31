@@ -68,7 +68,7 @@ Get-Command clipout -All | Format-Table CommandType, Name, Source -Auto
 | `--t` | `--trace` | Verbose diagnostics + written-file summary |
 | `--i` | `--image` | Treat the clipboard as an image |
 | `--view` | `--v` | View full clipboard text |
-| `--names` | `--list`, `--n` | List file names on the clipboard (file-drop and/or LLM bundle) |
+| `--names` | `--list`, `--n` | List clipboard file names and relative paths, one per line (pipe-friendly: no sizes, headers or colors) |
 | `--preview` | | Preview files in an LLM bundle (names, sizes, first lines) |
 | `--b64` | `--b` | Write the clipboard image as a Base64 text file |
 | `--data` | `--d` | Write the clipboard image as an HTML Base64 data URI file |
@@ -105,7 +105,7 @@ Get-Command clipout -All | Format-Table CommandType, Name, Source -Auto
 
 ```powershell
 clipout                         # Show the clipboard: file names, bundle preview, text, or image notice
-clipout --names                 # Just show the file names on the clipboard
+clipout --names                 # Relative paths of clipboard files, one per line
 clipout --preview               # Show names, sizes and previews of an LLM bundle's files
 clipout .\out\                  # Paste copied files into .\out\
 clipout --files --dry-run       # Preview a file-drop paste without writing anything
@@ -135,6 +135,8 @@ clipout --diff notes.txt        # Diff clipboard text against notes.txt
 - **Round-trips with clipin.** A bundle produced by `clipin *.rs --llm` is extracted by `clipout --llm`; matching `--fence:` markers keeps custom fences intact. `clipin` bundles with a manifest, `symbols:` lines, longer backtick fences, and `base64` blocks for images/PDFs/binary files are all supported — base64 blocks are decoded back into real bytes. Extensionless file names (`LICENSE`, `NOTICE`, `COPYING`, `Makefile`, `Dockerfile`, …) are recognised as names, so they extract as themselves instead of becoming unnamed `file_?.txt` blocks.
 - **Truncated previews.** `clipin --summary` puts a 128-byte text preview *and* the full `CF_HDROP` file list on the clipboard. A bare `clipout` lists the real file names; when you give it a destination it pastes the real files, and it refuses to write the truncated text over a file if no file-drop is present.
 - **Encoding.** Text files are written as clean UTF-8 (no byte-order mark). Line endings in extracted bundle text files are normalized to CRLF.
+- **`--names` output.** One relative path per line and nothing else — no byte counts, headers or escape codes — so it pipes cleanly (`clipout --names | ForEach-Object { ... }`). Paths are relative to the files' common folder (`src/main.rs`, `docs/guide.md`), falling back to the file name when no shared root exists; untitled fenced blocks are skipped. When the clipboard holds no files, a note goes to stderr and stdout stays empty.
+- **Pipe safety.** Writing to a closed pipe (`clipout --names | head -1`) exits quietly instead of panicking.
 - **Errors & diagnostics.** Every flag form from the original CLI is still accepted (including `/merge*`, `-l`, `--v`, `/?`); unrecognized arguments produce a warning instead of a hard failure. Binary files are not diffed as text, unsafe bundle paths (`..\`, drive letters, `CON`/`NUL`) are skipped, and `--trace` shows detected clipboard formats and mode decisions.
 
 ## Testing
