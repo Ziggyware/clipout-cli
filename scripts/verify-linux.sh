@@ -87,13 +87,17 @@ build_logic_harness() {
 
   say "CLI smoke test"
   "$dir/clipout" --help >/dev/null
-  # Unknown flags must fail loudly with exit code 2.
-  if "$dir/clipout" --definitely-not-a-flag >/dev/null 2>&1; then
-    die "unknown flag was accepted (expected exit code 2)"
-  else
-    [[ $? -eq 2 ]] || die "unknown flag exit code was not 2"
-  fi
-  echo "  --help OK, unknown-flag exit code OK"
+  # Unknown flags warn but must not fail (the original CLI ignored them).
+  err="$("$dir/clipout" --definitely-not-a-flag 2>&1 >/dev/null || true)"
+  case "$err" in
+    *"unrecognized argument"*) ;;
+    *) die "unknown flag did not warn: $err" ;;
+  esac
+  # The stubbed clipboard is empty, so a bare run must report that and exit 1
+  # without writing anything.
+  "$dir/clipout" >/dev/null 2>&1 && die "empty clipboard should exit 1"
+  [[ $? -eq 1 ]] || die "empty clipboard exit code was not 1"
+  echo "  --help OK, unknown-flag warning OK, empty-clipboard exit 1 OK"
 }
 
 build_clipboard_harness() {

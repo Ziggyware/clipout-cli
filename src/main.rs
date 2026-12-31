@@ -2,11 +2,14 @@
 //!
 //! Mode selection is intentionally simple and predictable:
 //!   1. Inspection flags (`--help`, `--names`, `--view`, `--preview`, `/diff`)
-//!   2. Explicit mode flags (`--files`, `--image`/`--b64`/`--data`, `--llm`, `--text`)
-//!   3. Auto-detection: copied files -> image -> LLM bundle -> plain text.
+//!   2. No destination and no explicit mode -> *show* the clipboard, never write.
+//!   3. Explicit mode flags (`--files`, `--image`/`--b64`/`--data`, `--llm`,
+//!      `--text`) or a destination -> write, using the historical precedence:
+//!      copied files -> image -> text (bundles only extract with `--llm`).
 //!
-//! `clipin` writes both `CF_HDROP` and `CF_UNICODETEXT` for most modes, so
-//! files are checked before text and both are read from one clipboard snapshot.
+//! `clipin` writes both `CF_HDROP` and `CF_UNICODETEXT` for most modes, so both
+//! are read from a single clipboard snapshot and a bare `clipout` reports the
+//! file names instead of silently copying over files in the current directory.
 
 use std::collections::HashSet;
 use std::fs;
@@ -56,6 +59,7 @@ fn help_text(color: bool) -> String {
         "{b}clipout{r} — paste clipboard contents to disk
   {d}USAGE{r}
     clipout [destination] [flags]
+    With no destination and no mode flag, clipout only *shows* the clipboard.
   {d}FLAGS{r}
     {f}--h --help{r}          Show this message
     {f}--t --trace{r}         Verbose diagnostics + written-file summary
@@ -66,7 +70,7 @@ fn help_text(color: bool) -> String {
     {f}--b64{r}               Write clipboard image as a Base64 text file
     {f}--data{r}              Write clipboard image as an HTML Base64 data URI file
     {f}--files{r}             Paste copied files (CF_HDROP), ignoring clipboard text
-    {f}--text{r}              Write clipboard text to disk, ignoring files/image
+    {f}--text{r}              Write clipboard text to a file, ignoring files/image
     {f}--llm{r}               Extract an LLM fenced-block bundle to disk
     {f}--u --unnamed{r}       Include unnamed file_?.txt fenced blocks
     {f}--skip-existing{r}     Do not overwrite existing files
@@ -77,13 +81,14 @@ fn help_text(color: bool) -> String {
     {f}/diff [target]{r}      Diff clipboard against disk
 
   {d}EXAMPLES{r}
-    clipout                   # Paste copied files, preview an LLM bundle, or echo text
-    clipout .\\out\\            # Paste copied files / extract bundle into .\\out\\
-    clipout --names           # Just show the file names on the clipboard
-    clipout --preview         # Show files inside an LLM clipboard bundle
-    clipout --files --dry-run # Preview a file-drop paste
-    clipout shot.png          # Save a clipboard screenshot
-    clipout --llm             # Extract every file from an LLM bundle into cwd
+    clipout                    # Show the clipboard (files, bundle, image, or text)
+    clipout --names            # Just show the file names on the clipboard
+    clipout --preview          # Show files inside an LLM clipboard bundle
+    clipout .\\out\\             # Paste copied files into .\\out\\
+    clipout --files --dry-run  # Preview a file-drop paste
+    clipout --llm              # Extract every file from an LLM bundle into cwd
+    clipout shot.png           # Save a clipboard screenshot
+    clipout notes.txt          # Write clipboard text to a file
 ",
         b = b,
         d = d,
@@ -407,14 +412,22 @@ fn trace_diagnostics(
 }
 
 fn do_file_drop(cfg: &Cfg, files: &[PathBuf], dest: &Destination) -> i32 {
+    // Historical behavior: a file-looking destination is treated as a place to
+    // put the copy, so its parent directory is used (cwd when there is none).
     let dest_dir = match dest {
         Destination::Dir(d) => d.clone(),
         Destination::File(f) => {
+            let parent = f
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(cwd);
             eprintln!(
-                "clipout: '{}' is a file; pass a directory (ending in '\\' to create one) to paste files.",
-                f.display()
+                "clipout: '{}' is a file name; pasting into '{}' instead.",
+                f.display(),
+                parent.display()
             );
-            return 1;
+            parent
         }
     };
     if !cfg.dry_run {
@@ -632,43 +645,118 @@ fn do_text(cfg: &Cfg, text: &str, dest: &Destination, truncated: bool) -> i32 {
                 }
             }
         }
-        Destination::Dir(d) => {
-            if cfg.positional.is_none() {
-                println!("\n{}\n", text);
-                return 0;
-            }
-            let out = d.join("clipboard_output.txt");
-            if truncated {
-                eprintln!(
-                    "clipout: refusing to write {}: clipboard is a truncated preview (first 128 bytes only).",
-                    out.display()
-                );
-                return 1;
-            }
-            if cfg.skip_existing && out.exists() {
-                println!("skipped (exists): {}", out.display());
-                return 0;
-            }
+        Destination::Dir(_) => {
+            // Historical contract: text with a directory destination is echoed
+            // to the console instead of being written to an implicit file name.
             if cfg.dry_run {
-                println!("[dry-run] Text -> {}", out.display());
+                println!("[dry-run] Text -> console ({} bytes)", text.len());
                 return 0;
             }
-            if let Err(e) = fs::create_dir_all(d) {
-                eprintln!("clipout: cannot create '{}': {}", d.display(), e);
-                return 1;
-            }
-            match write_text(&out, text) {
-                Ok(()) => {
-                    println!("Text written {}", out.display());
-                    0
-                }
-                Err(e) => {
-                    eprintln!("clipout: failed to write {}: {}", out.display(), e);
-                    1
-                }
-            }
+            println!("\n{}\n", text);
+            0
         }
     }
+}
+
+/// Show the clipboard without touching the disk.
+///
+/// This is what a bare `clipout` (no destination, no mode flag) does: list the
+/// copied file names, preview an LLM bundle, print plain text, or describe an
+/// image. Writing always requires a destination or an explicit mode flag.
+fn do_show(cfg: &Cfg, text: &str, files: &[PathBuf], has_img: bool, items: &[bundle::Rec], truncated: bool) -> i32 {
+    let (cyan, dim, reset) = color_pair(cfg);
+    let mut shown = false;
+
+    if !files.is_empty() {
+        let base = paths::common_ancestor(files);
+        println!(
+            "{}{} copied file(s) on the clipboard:{}",
+            cyan,
+            files.len(),
+            reset
+        );
+        for f in files {
+            let rel = paths::display_relative(f, base.as_deref());
+            let meta = fs::metadata(f);
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let kind = if meta.as_ref().map(|m| m.is_dir()).unwrap_or(false) {
+                "dir".to_string()
+            } else {
+                format!("{} bytes", add_commas(size as i64))
+            };
+            println!(
+                "  {}{}{} {}({}){}",
+                cyan,
+                rel.display(),
+                reset,
+                dim,
+                kind,
+                reset
+            );
+        }
+        shown = true;
+        if !items.is_empty() {
+            println!();
+        }
+    }
+
+    if !items.is_empty() {
+        if files.is_empty() {
+            println!(
+                "{}LLM bundle on the clipboard ({} file(s)):{}",
+                cyan,
+                items.len(),
+                reset
+            );
+        }
+        preview_llm_items(cfg, items);
+        shown = true;
+    } else if files.is_empty() && !text.trim().is_empty() {
+        if truncated {
+            println!(
+                "{}clipboard holds only a truncated 128-byte preview — no files were attached.{}",
+                dim, reset
+            );
+        }
+        println!("{}", text);
+        shown = true;
+    }
+
+    if has_img {
+        if shown {
+            println!("{}clipboard also contains an image.{}", dim, reset);
+        } else {
+            println!("{}clipboard contains an image (no text or files).{}", dim, reset);
+            shown = true;
+        }
+    }
+
+    if !shown {
+        eprintln!("clipout: clipboard is empty or contains an unsupported format. Run 'clipout --help'.");
+        return 1;
+    }
+
+    // Non-destructive hints for the next step.
+    println!();
+    if !files.is_empty() {
+        println!(
+            "{}nothing was written.{}  Paste these files with {}clipout .\\{} (add --dry-run to preview).",
+            dim, reset, cyan, reset
+        );
+    }
+    if !items.is_empty() {
+        println!(
+            "{}nothing was written.{}  Extract this bundle with {}clipout --llm{} (or {}clipout --names{} to just list it).",
+            dim, reset, cyan, reset, cyan, reset
+        );
+    }
+    if has_img {
+        println!(
+            "{}nothing was written.{}  Save the image with {}clipout clipboard.png{}.",
+            dim, reset, cyan, reset
+        );
+    }
+    0
 }
 
 fn do_diff(cfg: &Cfg, text: &str, files: &[PathBuf]) -> i32 {
@@ -755,9 +843,12 @@ fn run() -> i32 {
         return 0;
     }
     if !cfg.unknown.is_empty() {
-        eprintln!("clipout: unrecognized argument(s): {}", cfg.unknown.join(", "));
-        eprintln!("Run 'clipout --help' for usage.");
-        return 2;
+        // The original parser ignored unknown arguments; warn instead of
+        // failing so existing scripts keep working.
+        eprintln!(
+            "clipout: ignoring unrecognized argument(s): {} (see 'clipout --help')",
+            cfg.unknown.join(", ")
+        );
     }
     if cfg.fence.is_empty() {
         eprintln!("clipout: --fence: cannot be empty.");
@@ -805,12 +896,20 @@ fn run() -> i32 {
         return do_diff(&cfg, &text, &files);
     }
 
+    let explicit_mode = cfg.force_files
+        || cfg.force_image
+        || cfg.as_b64
+        || cfg.as_data
+        || cfg.from_llm
+        || cfg.force_text;
+    let wants_write = cfg.positional.is_some() || explicit_mode;
+
     if cfg.force_files {
         if files.is_empty() {
-            eprintln!("clipout: --files: clipboard contains no files (CF_HDROP).");
-            return 1;
+            eprintln!("clipout: --files: clipboard contains no copied files; ignoring the flag.");
+        } else {
+            return do_file_drop(&cfg, &files, &dest);
         }
-        return do_file_drop(&cfg, &files, &dest);
     }
     if cfg.force_image || cfg.as_b64 || cfg.as_data {
         if !has_img {
@@ -820,9 +919,15 @@ fn run() -> i32 {
         return do_image(&cfg, &dest);
     }
     if cfg.from_llm {
-        if truncated {
+        if truncated && files.is_empty() {
             eprintln!(
-                "clipout: refusing to extract a truncated 128-byte preview; use --files to paste the full files on the clipboard."
+                "clipout: refusing to extract a truncated 128-byte preview; the full files are not on the clipboard."
+            );
+            return 1;
+        }
+        if truncated && !files.is_empty() {
+            eprintln!(
+                "clipout: clipboard text is a truncated preview; use 'clipout .\\' or --files to paste the full copied files."
             );
             return 1;
         }
@@ -830,44 +935,44 @@ fn run() -> i32 {
             eprintln!("clipout: --llm: no fenced file blocks found in clipboard text.");
             return 1;
         }
+        if matches!(dest, Destination::Dir(_)) {
+            println!(
+                "{}Extracting {} file(s) from the LLM bundle...{}",
+                color_pair(&cfg).1,
+                items.len(),
+                color_pair(&cfg).2
+            );
+        }
         return do_llm_extract(&cfg, &items, &dest);
     }
     if cfg.force_text {
+        if text.trim().is_empty() {
+            eprintln!("clipout: --text: clipboard contains no text.");
+            return 1;
+        }
         return do_text(&cfg, &text, &dest, truncated);
     }
 
-    // Auto mode: copied files win. This makes "copy in Explorer / clipin then
-    // just run clipout" work identically, even for clipin --summary (where the
-    // text is only a preview and CF_HDROP holds the real files).
+    // No destination and no explicit mode: show the clipboard, never write.
+    if !wants_write {
+        return do_show(&cfg, &text, &files, has_img, &items, truncated);
+    }
+
+    // A destination or an explicit mode was given, so writing is expected.
+    // Precedence follows the historical contract: copied files first, then an
+    // image for image destinations, then text (bundles need --llm to extract).
     if !files.is_empty() {
         return do_file_drop(&cfg, &files, &dest);
     }
-    if truncated {
-        eprintln!(
-            "clipout: clipboard contains only a truncated 128-byte preview and no file-drop."
-        );
-        return 1;
-    }
-    if !items.is_empty() {
-        let (_, dim, reset) = color_pair(&cfg);
-        // A directory destination + LLM bundle (with no CF_HDROP) auto-extracts.
-        if matches!(dest, Destination::Dir(_)) && cfg.positional.is_some() {
-            println!(
-                "{}Extracting {} file(s) from LLM bundle...{}",
-                dim,
-                items.len(),
-                reset
-            );
-            return do_llm_extract(&cfg, &items, &dest);
-        }
-        preview_llm_items(&cfg, &items);
-        return 0;
-    }
-    if has_img {
+    if has_img && matches!(dest, Destination::File(_)) {
         return do_image(&cfg, &dest);
     }
     if !text.trim().is_empty() {
-        return do_text(&cfg, &text, &dest, false);
+        return do_text(&cfg, &text, &dest, truncated);
+    }
+    if has_img {
+        // Directory destination: synthesize clipboard.png, as documented.
+        return do_image(&cfg, &dest);
     }
 
     eprintln!("clipout: clipboard is empty or contains an unsupported format. Run 'clipout --help'.");

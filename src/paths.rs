@@ -32,13 +32,25 @@ pub fn is_dir_hint(s: &str) -> bool {
     s.ends_with('/') || s.ends_with('\\')
 }
 
+/// Drop trailing separators so `out\`, `out/` and `out` all name the same
+/// directory. Roots (`/`, `\\`, `C:\`) are returned unchanged.
+pub fn trim_trailing_separators(raw: &str) -> &str {
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed.ends_with(':') {
+        raw
+    } else {
+        trimmed
+    }
+}
+
 /// A trailing separator or an existing directory means "paste into directory";
 /// a missing path without a separator is treated as a file path.
 pub fn resolve_destination(positional: Option<&str>, cwd: &Path) -> Destination {
     match positional {
         None => Destination::Dir(cwd.to_path_buf()),
         Some(raw) => {
-            let p = PathBuf::from(raw);
+            let cleaned = trim_trailing_separators(raw);
+            let p = PathBuf::from(cleaned);
             let abs = if p.is_absolute() { p } else { cwd.join(p) };
             if is_dir_hint(raw) || abs.is_dir() {
                 Destination::Dir(abs)
@@ -260,6 +272,25 @@ mod tests {
         assert_eq!(safe_relative_path("CON"), None);
         assert_eq!(safe_relative_path("src/NUL.txt"), None);
         assert_eq!(safe_relative_path("a:b.txt"), None);
+    }
+
+    #[test]
+    fn trailing_separators_collapse_to_one_directory() {
+        assert_eq!(trim_trailing_separators("out\\"), "out");
+        assert_eq!(trim_trailing_separators("out/"), "out");
+        assert_eq!(trim_trailing_separators("C:\\out\\"), "C:\\out");
+        assert_eq!(trim_trailing_separators("/"), "/");
+        assert_eq!(trim_trailing_separators("C:\\"), "C:\\");
+
+        let cwd = Path::new("/tmp/work");
+        assert_eq!(
+            resolve_destination(Some("out\\"), cwd),
+            Destination::Dir(PathBuf::from("/tmp/work/out"))
+        );
+        assert_eq!(
+            resolve_destination(Some("out"), cwd),
+            Destination::File(PathBuf::from("/tmp/work/out"))
+        );
     }
 
     #[test]

@@ -35,7 +35,7 @@ verification setup instructions.
 
 The current sources were built and unit-tested on Linux using a Rust 1.88.0
 toolchain pulled from npm (`registry.npmjs.org/@rustbin/...`) because `rustup`
-was unavailable: 18 logic tests plus 2 clipboard tests pass with `-D warnings`.
+was unavailable: 21 logic tests plus 2 clipboard tests pass with `-D warnings`.
 The whole recipe is scripted:
 
 ```bash
@@ -72,7 +72,7 @@ Get-Command clipout -All | Format-Table CommandType, Name, Source -Auto
 | `--preview` | | Preview files in an LLM bundle (names, sizes, first lines) |
 | `--b64` | `--b` | Write the clipboard image as a Base64 text file |
 | `--data` | `--d` | Write the clipboard image as an HTML Base64 data URI file |
-| `--files` | `--f` | Force file-drop paste (ignore clipboard text) |
+| `--files` | `--f` | Prefer a file-drop paste (ignore clipboard text); warns if there are no copied files |
 | `--text` | | Force plain-text output (ignore files/image) |
 | `--llm` | `--l` | Extract an LLM fenced-block bundle to disk |
 | `--u` | `--unnamed`, `--all` | Include unnamed `file_?.txt` fenced blocks |
@@ -88,21 +88,26 @@ Get-Command clipout -All | Format-Table CommandType, Name, Source -Auto
 `clipout` reads the clipboard once (text + files atomically) and selects a mode in this order:
 
 1. **Inspection** — `--help`, `--names`, `--preview`, `--view`, `/diff` never modify disk.
-2. **Explicit mode** — `--files`, `--image`/`--b64`/`--data`, `--llm`, `--text` force that mode.
-3. **Auto-detection**:
-   - **Copied files (`CF_HDROP`)** — pasted to the destination directory. This works for files copied in Explorer *and* for anything `clipin` put on the clipboard, including `clipin --summary` (whose text is only a 128-byte preview). No `clipin` step required.
-   - **Image** — a clipboard bitmap written to the given file (or `clipboard.png` when no file is named).
-   - **LLM bundle** — with no destination, previews the file names, sizes and first lines; with a directory destination, extracts the files automatically. `--llm` extracts into the current directory by default.
-   - **Text → file** — clipboard text written to the named file, or `clipboard_output.txt` inside an explicit directory.
-   - **Text → console** — with no destination at all, clipboard text is echoed to the terminal.
+2. **No destination and no mode flag** — `clipout` only *shows* what is on the clipboard and writes nothing:
+   - copied files: their names and sizes,
+   - an LLM bundle: the file names, sizes and first lines,
+   - plain text: the text,
+   - an image: a one-line notice,
+   - followed by a hint showing the exact command that would save it.
+3. **A destination or an explicit mode flag** — `clipout` writes, using the historical precedence:
+   - **Copied files (`CF_HDROP`)** — pasted into the destination directory. Works for files copied in Explorer *and* anything `clipin` put on the clipboard, including `clipin --summary` (whose text is only a 128-byte preview). No `clipin` step required.
+   - **Image** — written to a given file name, or to `clipboard.png` (`clipboard.b64.txt` / `clipboard.data.txt`) inside a directory destination.
+   - **Text → file** — clipboard text written to a named file.
+   - **Text → console** — text with a bare directory destination is echoed, never written to an implicit file name.
+   - **LLM bundle** — only extracted when `--llm` is passed (into the destination, else the current directory).
 
 ### Examples
 
 ```powershell
-clipout                         # Paste copied files into cwd (or preview an LLM bundle / echo text)
+clipout                         # Show the clipboard: file names, bundle preview, text, or image notice
 clipout --names                 # Just show the file names on the clipboard
 clipout --preview               # Show names, sizes and previews of an LLM bundle's files
-clipout .\out\                  # Paste copied files (or extract an LLM bundle) into .\out\
+clipout .\out\                  # Paste copied files into .\out\
 clipout --files --dry-run       # Preview a file-drop paste without writing anything
 clipout --llm                   # Extract every fenced file from an LLM bundle into cwd
 clipout --llm .\out\ --fence:~~~
@@ -112,28 +117,27 @@ clipout diagram.png --b64       # Write the image as a Base64 string
 clipout diagram.png --data      # Write the image as an HTML data URI
 clipout notes.txt               # Write clipboard text to a file
 clipout --diff notes.txt        # Diff clipboard text against notes.txt
-clipout                         # Echo plain clipboard text to the console
 ```
 
 ### Destination rules
 
-- No destination: files paste into the current directory; images become `clipboard.png` (`clipboard.b64.txt` / `clipboard.data.txt` for encodings); plain text is echoed; LLM text is previewed.
-- Trailing `\` or `/` (or an existing directory): always treated as a destination directory, created if needed.
-- Any other path: treated as a file path for text/images. When pasting copied files into a file path, `clipout` prints an error instead of silently writing elsewhere.
+- **No destination** with no mode flag = show only; nothing is written. Files, bundles and images are only saved when you name a destination or pass `--files`, `--llm`, `--image`, `--b64` or `--data`.
+- Trailing `\` or `/` (or an existing directory): always treated as a destination directory, created if needed. Trailing separators are normalized, so `out\`, `out/` and `out\` all mean the same directory.
+- Any other path: treated as a file path for text/images. When pasting copied files and the destination looks like a file, the copy goes into that file's parent directory (with a note), matching the original CLI.
 - `--skip-existing` protects existing files; duplicate filenames within a single paste are disambiguated with ` (2)`, ` (3)`, etc.
 - Copied folders are copied recursively, and a source file is never copied onto itself.
 
 ## Behavior notes
 
 - **Round-trips with clipin.** A bundle produced by `clipin *.rs --llm` is extracted by `clipout --llm`; matching `--fence:` markers keeps custom fences intact. `clipin` bundles with a manifest, `symbols:` lines, longer backtick fences, and `base64` blocks for images/PDFs/binary files are all supported — base64 blocks are decoded back into real bytes.
-- **Truncated previews.** `clipin --summary` puts a 128-byte text preview *and* the full `CF_HDROP` file list on the clipboard. `clipout` pastes the real files by default, and refuses to write the truncated text over a file if no file-drop is present.
+- **Truncated previews.** `clipin --summary` puts a 128-byte text preview *and* the full `CF_HDROP` file list on the clipboard. A bare `clipout` lists the real file names; when you give it a destination it pastes the real files, and it refuses to write the truncated text over a file if no file-drop is present.
 - **Encoding.** Text files are written as clean UTF-8 (no byte-order mark). Line endings in extracted bundle text files are normalized to CRLF.
-- **Errors & diagnostics.** Unknown flags are reported instead of silently ignored, binary files are not diffed as text, unsafe bundle paths (`..\`, drive letters, `CON`/`NUL`) are skipped, and `--trace` shows detected clipboard formats and mode decisions.
+- **Errors & diagnostics.** Every flag form from the original CLI is still accepted (including `/merge*`, `-l`, `--v`, `/?`); unrecognized arguments produce a warning instead of a hard failure. Binary files are not diffed as text, unsafe bundle paths (`..\`, drive letters, `CON`/`NUL`) are skipped, and `--trace` shows detected clipboard formats and mode decisions.
 
 ## Testing
 
 ```powershell
-cargo test                 # 20 unit tests (bundle parser, paths, config, clipboard helpers)
+cargo test                 # 23 unit tests (bundle parser, paths, config, clipboard helpers)
 cargo clippy -- -D warnings
 ```
 

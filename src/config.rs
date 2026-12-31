@@ -80,6 +80,10 @@ pub fn parse_argv(argv: &[String]) -> Cfg {
             }
             "--dry-run" | "--what-if" | "/dry-run" => c.dry_run = true,
             "--no-color" | "/no-color" => c.no_color = true,
+            // Accepted for compatibility: the original parser took these flags
+            // (they were never acted on). Ignoring them beats erroring out.
+            "/merge" | "--merge" | "/merge:ours" | "--merge:ours" | "/merge:theirs"
+            | "--merge:theirs" | "/merge:both" | "--merge:both" => {}
             _ => {
                 if let Some(v) = flag_value(a, &["--fmt:", "--fmt=", "/fmt:"]) {
                     c.fmt = Some(v.to_lowercase());
@@ -93,6 +97,8 @@ pub fn parse_argv(argv: &[String]) -> Cfg {
                 } else if c.positional.is_none() {
                     c.positional = Some(a.to_string());
                 } else {
+                    // Only one destination is supported; the original parser
+                    // ignored extras, so report rather than fail.
                     c.unknown.push(a.to_string());
                 }
             }
@@ -124,6 +130,26 @@ mod tests {
     fn reports_unknown_flags() {
         let c = parse_argv(&args(&["--llmm", "--fenc:~~~"]));
         assert_eq!(c.unknown.len(), 2);
+    }
+
+    #[test]
+    fn accepts_legacy_aliases_from_the_original_cli() {
+        let c = parse_argv(&args(&[
+            "/merge:ours", "--file", "-l", "--v", "/?", "-unnamed",
+        ]));
+        assert!(c.unknown.is_empty());
+        assert!(c.force_files);
+        assert!(c.from_llm);
+        assert!(c.view);
+        assert!(c.help);
+        assert!(c.include_unnamed);
+    }
+
+    #[test]
+    fn only_the_first_positional_is_a_destination() {
+        let c = parse_argv(&args(&["out\\", "extra.txt"]));
+        assert_eq!(c.positional.as_deref(), Some("out\\"));
+        assert_eq!(c.unknown, vec!["extra.txt".to_string()]);
     }
 
     #[test]
