@@ -124,12 +124,15 @@ clipout --diff notes.txt        # Diff clipboard text against notes.txt
 - **No destination** with no mode flag = show only; nothing is written. Files, bundles and images are only saved when you name a destination or pass `--files`, `--llm`, `--image`, `--b64` or `--data`.
 - Trailing `\` or `/` (or an existing directory): always treated as a destination directory, created if needed. Trailing separators are normalized, so `out\`, `out/` and `out\` all mean the same directory.
 - Any other path: treated as a file path for text/images. When pasting copied files and the destination looks like a file, the copy goes into that file's parent directory (with a note), matching the original CLI.
+- `.` and `..` are normalized along with `.`-components and duplicate separators, so `clipout .\test.txt` never reports paths like `C:\dev\test\.\test.txt`.
+- Every paste prints the destination up front (`Pasting 6 item(s) from the clipboard into C:\dev\test`), and nested clipboard entries such as `src\main.rs` or `.termed\settings.json` get their subdirectories created before the copy.
 - `--skip-existing` protects existing files; duplicate filenames within a single paste are disambiguated with ` (2)`, ` (3)`, etc.
 - Copied folders are copied recursively, and a source file is never copied onto itself.
+- A file that vanished from disk after being copied is reported as `source no longer exists`, and copy failures always show both sides (`'<source>' -> '<destination>': <error>`), so it is never ambiguous which folder clipout wrote to.
 
 ## Behavior notes
 
-- **Round-trips with clipin.** A bundle produced by `clipin *.rs --llm` is extracted by `clipout --llm`; matching `--fence:` markers keeps custom fences intact. `clipin` bundles with a manifest, `symbols:` lines, longer backtick fences, and `base64` blocks for images/PDFs/binary files are all supported — base64 blocks are decoded back into real bytes.
+- **Round-trips with clipin.** A bundle produced by `clipin *.rs --llm` is extracted by `clipout --llm`; matching `--fence:` markers keeps custom fences intact. `clipin` bundles with a manifest, `symbols:` lines, longer backtick fences, and `base64` blocks for images/PDFs/binary files are all supported — base64 blocks are decoded back into real bytes. Extensionless file names (`LICENSE`, `NOTICE`, `COPYING`, `Makefile`, `Dockerfile`, …) are recognised as names, so they extract as themselves instead of becoming unnamed `file_?.txt` blocks.
 - **Truncated previews.** `clipin --summary` puts a 128-byte text preview *and* the full `CF_HDROP` file list on the clipboard. A bare `clipout` lists the real file names; when you give it a destination it pastes the real files, and it refuses to write the truncated text over a file if no file-drop is present.
 - **Encoding.** Text files are written as clean UTF-8 (no byte-order mark). Line endings in extracted bundle text files are normalized to CRLF.
 - **Errors & diagnostics.** Every flag form from the original CLI is still accepted (including `/merge*`, `-l`, `--v`, `/?`); unrecognized arguments produce a warning instead of a hard failure. Binary files are not diffed as text, unsafe bundle paths (`..\`, drive letters, `CON`/`NUL`) are skipped, and `--trace` shows detected clipboard formats and mode decisions.

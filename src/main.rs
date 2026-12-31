@@ -84,7 +84,7 @@ fn help_text(color: bool) -> String {
     clipout                    # Show the clipboard (files, bundle, image, or text)
     clipout --names            # Just show the file names on the clipboard
     clipout --preview          # Show files inside an LLM clipboard bundle
-    clipout .\\out\\             # Paste copied files into .\\out\\
+    clipout .\\out\\             # Paste copied files into .\\out\\ (subfolders recreated)
     clipout --files --dry-run  # Preview a file-drop paste
     clipout --llm              # Extract every file from an LLM bundle into cwd
     clipout shot.png           # Save a clipboard screenshot
@@ -442,6 +442,14 @@ fn do_file_drop(cfg: &Cfg, files: &[PathBuf], dest: &Destination) -> i32 {
     let mut stats = paths::CopyStats::default();
     let prefix = if cfg.dry_run { "[dry-run] " } else { "" };
     let (cyan, dim, reset) = color_pair(cfg);
+    println!(
+        "{}{} {} item(s) from the clipboard into {}{}",
+        dim,
+        if cfg.dry_run { "Would paste" } else { "Pasting" },
+        files.len(),
+        dest_dir.display(),
+        reset
+    );
 
     for src in files {
         let rel = paths::display_relative(src, base.as_deref());
@@ -464,7 +472,14 @@ fn do_file_drop(cfg: &Cfg, files: &[PathBuf], dest: &Destination) -> i32 {
                 println!("skipped (same file): {}", shown.display());
             }
             Err(e) => {
-                eprintln!("clipout: {}: {}", src.display(), e);
+                // Name both sides: the old message showed only the source, which
+                // made it look like clipout was writing into the source folder.
+                eprintln!(
+                    "clipout: failed to copy '{}' -> '{}': {}",
+                    src.display(),
+                    out.display(),
+                    e
+                );
                 stats.failures += 1;
             }
         }
@@ -937,9 +952,10 @@ fn run() -> i32 {
         }
         if matches!(dest, Destination::Dir(_)) {
             println!(
-                "{}Extracting {} file(s) from the LLM bundle...{}",
+                "{}Extracting {} file(s) from the LLM bundle into {}{}",
                 color_pair(&cfg).1,
                 items.len(),
+                dest_path(&dest).display(),
                 color_pair(&cfg).2
             );
         }
