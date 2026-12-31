@@ -114,8 +114,8 @@ What it does, and the result on this branch:
 | Step | Result |
 |---|---|
 | build `src/main.rs` with the Win32 layer stubbed, `-D warnings` | clean, no warnings |
-| 18 unit tests (`bundle`, `paths`, `config`, `imgutil`) | 18 passed |
-| CLI smoke test: `--help`, unknown flag exits `2` | passed |
+| 21 unit tests (`bundle`, `paths`, `config`, `imgutil`) | 21 passed |
+| CLI smoke test: `--help`, unknown flags warn, empty clipboard exits `1` | passed |
 | 2 `clipboard.rs` tests against a `winapi` stub, `-D warnings` | 2 passed |
 
 Sample output:
@@ -127,7 +127,7 @@ rustc 1.88.0 (6b00bc388 2025-06-23)
 ==> running unit tests (parsers, paths, config)
 test result: ok. 18 passed; 0 failed; ...
 ==> CLI smoke test
-  --help OK, unknown-flag exit code OK
+  --help OK, unknown-flag warning OK, empty-clipboard exit 1 OK
 ==> running clipboard tests (winapi stub, -D warnings)
 test result: ok. 2 passed; 0 failed; ...
 ==> verification passed
