@@ -163,12 +163,15 @@ fn build_hunks(edits: &[Edit], context: usize) -> Vec<Hunk> {
         let mut body = Vec::with_capacity(hunk_end - start);
         let (mut a_count, mut b_count) = (0usize, 0usize);
 
-        for e in &edits[start..hunk_end] {
+        for (k, e) in edits[start..hunk_end].iter().enumerate() {
             match *e {
                 Edit::Equal => {
                     a_count += 1;
                     b_count += 1;
-                    body.push((' ', 0));
+                    // Index of this context line on the disk ("a") side. It used
+                    // to be hard-coded to 0, so every context line rendered the
+                    // file's first line.
+                    body.push((' ', a_pos[start + k]));
                 }
                 Edit::Delete(ai) => {
                     a_count += 1;
@@ -231,7 +234,20 @@ fn common_suffix_len(a: &[char], b: &[char], prefix: usize) -> usize {
         .count()
 }
 
-fn render_intraline(old: &str, new: &str) -> (String, String) {
+fn render_intraline(old: &str, new: &str, color: bool) -> (String, String) {
+    let (del_fg, ins_fg, del_emph, ins_emph, del_bg, ins_bg, reset) = if color {
+        (
+            pal::DEL_FG,
+            pal::INS_FG,
+            pal::DEL_EMPH,
+            pal::INS_EMPH,
+            pal::DEL_BG,
+            pal::INS_BG,
+            pal::RESET,
+        )
+    } else {
+        ("", "", "", "", "", "", "")
+    };
     let oc: Vec<char> = old.chars().collect();
     let nc: Vec<char> = new.chars().collect();
 
@@ -245,8 +261,8 @@ fn render_intraline(old: &str, new: &str) -> (String, String) {
 
     if old_covered && new_covered {
         return (
-            format!("{}{}{}", pal::DEL_FG, old, pal::RESET),
-            format!("{}{}{}", pal::INS_FG, new, pal::RESET),
+            format!("{}{}{}", del_fg, old, reset),
+            format!("{}{}{}", ins_fg, new, reset),
         );
     }
 
@@ -267,27 +283,58 @@ fn render_intraline(old: &str, new: &str) -> (String, String) {
     let new_suf: String = nc[nc.len() - suffix..].iter().collect();
 
     let old_out = if old_mid.is_empty() {
-        format!("{}{}{}{}", pal::DEL_FG, old_pre, old_suf, pal::RESET)
+        format!("{}{}{}{}", del_fg, old_pre, old_suf, reset)
     } else {
         format!(
             "{}{}{}{}{}{}{}{}",
-            pal::DEL_FG, old_pre, pal::DEL_EMPH, old_mid, pal::RESET, pal::DEL_BG, pal::DEL_FG, old_suf
+            del_fg, old_pre, del_emph, old_mid, reset, del_bg, del_fg, old_suf
         )
     };
     let new_out = if new_mid.is_empty() {
-        format!("{}{}{}{}", pal::INS_FG, new_pre, new_suf, pal::RESET)
+        format!("{}{}{}{}", ins_fg, new_pre, new_suf, reset)
     } else {
         format!(
             "{}{}{}{}{}{}{}{}",
-            pal::INS_FG, new_pre, pal::INS_EMPH, new_mid, pal::RESET, pal::INS_BG, pal::INS_FG, new_suf
+            ins_fg, new_pre, ins_emph, new_mid, reset, ins_bg, ins_fg, new_suf
         )
     };
 
     (old_out, new_out)
 }
 
-fn colorize_diff(name: &str, unnamed: bool, a: &[&str], b: &[&str], disk_content: &str, clip: &str, hunks: &[Hunk], max_changes: usize) {
-    use pal::*;
+fn colorize_diff(
+    name: &str,
+    unnamed: bool,
+    a: &[&str],
+    b: &[&str],
+    color: bool,
+    disk_content: &str,
+    clip: &str,
+    hunks: &[Hunk],
+    max_changes: usize,
+) {
+    // Shadow the palette with empty strings when color is off, so every
+    // formatting expression below stays a single code path.
+    #[allow(non_snake_case)]
+    let (HEADER_FILE, UNNAMED_FILE, HEADER_HUNK_FG, UNNAMED_HUNK_FG, HEADER_HUNK_RANGE, DEL_FG, INS_FG, CTX_FG, NO_NEWLINE, DEL_BG, INS_BG, HUNK_BG, RESET) = if color {
+        (
+            pal::HEADER_FILE,
+            pal::UNNAMED_FILE,
+            pal::HEADER_HUNK_FG,
+            pal::UNNAMED_HUNK_FG,
+            pal::HEADER_HUNK_RANGE,
+            pal::DEL_FG,
+            pal::INS_FG,
+            pal::CTX_FG,
+            pal::NO_NEWLINE,
+            pal::DEL_BG,
+            pal::INS_BG,
+            pal::HUNK_BG,
+            pal::RESET,
+        )
+    } else {
+        ("", "", "", "", "", "", "", "", "", "", "", "", "")
+    };
 
     let a_no_trailing_nl = !disk_content.is_empty() && !disk_content.ends_with('\n');
     let b_no_trailing_nl = !clip.is_empty() && !clip.ends_with('\n');
@@ -362,7 +409,7 @@ fn colorize_diff(name: &str, unnamed: bool, a: &[&str], b: &[&str], disk_content
                 '-' => {
                     let rendered = if let Some(j) = pair_of[i] {
                         if hunk.body[j].0 == '+' {
-                            let (old_out, _) = render_intraline(raw_line, b[hunk.body[j].1]);
+                            let (old_out, _) = render_intraline(raw_line, b[hunk.body[j].1], color);
                             old_out
                         } else {
                             format!("{}{}{}", DEL_FG, raw_line, RESET)
@@ -376,7 +423,7 @@ fn colorize_diff(name: &str, unnamed: bool, a: &[&str], b: &[&str], disk_content
                 '+' => {
                     let rendered = if let Some(j) = pair_of[i] {
                         if hunk.body[j].0 == '-' {
-                            let (_, new_out) = render_intraline(a[hunk.body[j].1], raw_line);
+                            let (_, new_out) = render_intraline(a[hunk.body[j].1], raw_line, color);
                             new_out
                         } else {
                             format!("{}{}{}", INS_FG, raw_line, RESET)
@@ -407,11 +454,13 @@ fn colorize_diff(name: &str, unnamed: bool, a: &[&str], b: &[&str], disk_content
     }
 }
 
-pub fn unified_diff(_cfg: &Cfg, name: &str, unnamed: bool, clip: &str, disk: &Path, max_changes: usize) {
+pub fn unified_diff(cfg: &Cfg, name: &str, unnamed: bool, clip: &str, disk: &Path, max_changes: usize) {
+    let color = cfg.color();
     let disk_bytes = fs::read(disk).unwrap_or_default();
     if crate::imgutil::looks_binary(&disk_bytes) || crate::imgutil::looks_binary(clip.as_bytes()) {
         println!(
-            "\x1b[1;33m{}: binary file ({} bytes on disk, {} bytes on clipboard) — diff unavailable\x1b[0m",
+            "{}{}: binary file ({} bytes on disk, {} bytes on clipboard) — diff unavailable\x1b[0m",
+            if color { "\x1b[1;33m" } else { "" },
             name,
             disk_bytes.len(),
             clip.len()
@@ -426,5 +475,5 @@ pub fn unified_diff(_cfg: &Cfg, name: &str, unnamed: bool, clip: &str, disk: &Pa
     let edits = diff_lines(&a, &b);
     let hunks = build_hunks(&edits, 3);
 
-    colorize_diff(name, unnamed, &a, &b, &disk_content, clip, &hunks, max_changes);
+    colorize_diff(name, unnamed, &a, &b, color, &disk_content, clip, &hunks, max_changes);
 }

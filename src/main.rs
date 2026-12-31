@@ -209,28 +209,13 @@ fn preview_llm_items(cfg: &Cfg, items: &[bundle::Rec]) {
 /// file on the clipboard, deduplicated, in clipboard order. No sizes, headers,
 /// colors or synthetic `file_?.txt` names — this is meant to be piped.
 fn clipboard_name_list(cfg: &Cfg, text: &str, files: &[PathBuf]) -> Vec<String> {
-    let mut seen: HashSet<String> = HashSet::new();
     let mut names: Vec<String> = Vec::new();
-    let push = |display: &str, keys: &[String], seen: &mut HashSet<String>, names: &mut Vec<String>| {
-        if keys.iter().any(|k| seen.contains(k)) {
-            return;
-        }
-        for k in keys {
-            seen.insert(k.clone());
-        }
-        names.push(display.to_string());
-    };
 
     if !cfg.from_llm && !files.is_empty() {
         let base = paths::common_ancestor(files);
         for f in files {
             let rel = paths::display_relative(f, base.as_deref());
-            let display = rel.display().to_string();
-            let mut keys = vec![display.replace('\\', "/")];
-            if let Some(name) = f.file_name() {
-                keys.push(name.to_string_lossy().into_owned());
-            }
-            push(&display, &keys, &mut seen, &mut names);
+            add_name(&mut names, rel.display().to_string());
         }
     }
 
@@ -240,15 +225,35 @@ fn clipboard_name_list(cfg: &Cfg, text: &str, files: &[PathBuf]) -> Vec<String> 
         if it.unnamed {
             continue;
         }
-        let display = it.name.replace('\\', "/");
-        let mut keys = vec![display.clone()];
-        if let Some(base) = display.rsplit('/').next() {
-            keys.push(base.to_string());
-        }
-        push(&display, &keys, &mut seen, &mut names);
+        add_name(&mut names, it.name.replace('\\', "/"));
     }
 
     names
+}
+
+/// Append a name unless it duplicates one already listed. A bare file name and a
+/// folder-qualified version of the same file collapse into the qualified one, so
+/// a `CF_HDROP` basename never hides the bundle's `src/main.rs`.
+fn add_name(names: &mut Vec<String>, candidate: String) {
+    let norm = candidate.replace('\\', "/");
+    for existing in names.iter_mut() {
+        let cur = existing.replace('\\', "/");
+        if cur == norm {
+            return;
+        }
+        let (short, long) = if cur.len() < norm.len() {
+            (cur.clone(), norm.clone())
+        } else {
+            (norm.clone(), cur.clone())
+        };
+        if !short.contains('/') && long.ends_with(&format!("/{}", short)) {
+            if long == norm {
+                *existing = candidate.clone();
+            }
+            return;
+        }
+    }
+    names.push(candidate);
 }
 
 fn print_clipboard_names(cfg: &Cfg, text: &str, files: &[PathBuf]) -> i32 {
@@ -788,8 +793,62 @@ fn do_show(cfg: &Cfg, text: &str, files: &[PathBuf], has_img: bool, items: &[bun
     0
 }
 
+/// `clipin` only writes the bare file name into a bundle when the file is not
+/// under the directory it was run from (`get_relative_name` falls back to
+/// `file_name()`), so a bundle can say `main.rs` while `CF_HDROP` still holds
+/// the real layout, `src\main.rs`. Reconcile the two so diffs, previews and
+/// extraction all see the same relative paths as `--names`.
+fn reconcile_bundle_names(mut items: Vec<bundle::Rec>, files: &[PathBuf]) -> Vec<bundle::Rec> {
+    if items.is_empty() || files.is_empty() {
+        return items;
+    }
+    let base = paths::common_ancestor(files);
+    let candidates: Vec<String> = files
+        .iter()
+        .map(|f| {
+            paths::display_relative(f, base.as_deref())
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    let same_len = candidates.len() == items.len();
+
+    for (idx, it) in items.iter_mut().enumerate() {
+        if it.unnamed {
+            continue;
+        }
+        let name = it.name.replace('\\', "/");
+        // Only fill in detail that the bundle lost: never downgrade a name that
+        // already carries its folder, and never replace with a bare basename.
+        if name.contains('/') || candidates.iter().any(|c| *c == name) {
+            continue;
+        }
+        let base_name = name.rsplit('/').next().unwrap_or(&name);
+        let matches: Vec<&String> = candidates
+            .iter()
+            .filter(|c| c.rsplit('/').next() == Some(base_name))
+            .collect();
+        let chosen = match matches.len() {
+            1 => Some(matches[0].clone()),
+            // Duplicate basenames: clipin emits in the same order as the file
+            // list, so fall back to pairing by position.
+            _ if matches.len() > 1 && same_len => candidates.get(idx).cloned(),
+            _ => None,
+        };
+        if let Some(chosen) = chosen {
+            if chosen.contains('/') {
+                it.name = chosen;
+            }
+        }
+    }
+    items
+}
+
 fn do_diff(cfg: &Cfg, text: &str, files: &[PathBuf]) -> i32 {
-    let items = bundle::filter_items(bundle::parse_fence(text, &cfg.fence), cfg.include_unnamed);
+    let items = reconcile_bundle_names(
+        bundle::filter_items(bundle::parse_fence(text, &cfg.fence), cfg.include_unnamed),
+        files,
+    );
 
     // A copied file on CF_HDROP can be diffed straight against a disk target.
     if items.is_empty() && !files.is_empty() {
@@ -853,7 +912,9 @@ fn do_diff(cfg: &Cfg, text: &str, files: &[PathBuf]) -> i32 {
         if idx > 0 {
             outln!();
         }
-        diff::unified_diff(cfg, &rel.to_string_lossy(), it.unnamed, &clip, &disk_path, 100);
+        // Diff headers use forward slashes, like git.
+        let shown = rel.to_string_lossy().replace('\\', "/");
+        diff::unified_diff(cfg, &shown, it.unnamed, &clip, &disk_path, 100);
         diffed += 1;
     }
     if diffed > 0 {
@@ -891,7 +952,10 @@ fn run() -> i32 {
     let truncated = clipboard::is_truncated_preview(&text);
     let cwd = cwd();
     let dest = paths::resolve_destination(cfg.positional.as_deref(), &cwd);
-    let items = bundle::filter_items(bundle::parse_fence(&text, &cfg.fence), cfg.include_unnamed);
+    let items = reconcile_bundle_names(
+        bundle::filter_items(bundle::parse_fence(&text, &cfg.fence), cfg.include_unnamed),
+        &files,
+    );
 
     if cfg.trace {
         trace_diagnostics(&cfg, &text, &files, has_img, &dest, items.len());
@@ -1037,6 +1101,59 @@ mod tests {
             assert!(!n.contains("bytes"), "unexpected annotation in {:?}", n);
             assert!(!n.contains('('), "unexpected annotation in {:?}", n);
         }
+    }
+
+    fn rec(name: &str) -> bundle::Rec {
+        bundle::Rec {
+            name: name.to_string(),
+            content: String::new(),
+            unnamed: false,
+            binary: None,
+        }
+    }
+
+    #[test]
+    fn bundle_names_recover_the_real_layout_from_the_file_drop() {
+        // clipin emits `main.rs` when it runs outside the repo, but CF_HDROP
+        // still knows the file lived in `src/`.
+        let files = vec![
+            PathBuf::from("/repo/Cargo.lock"),
+            PathBuf::from("/repo/src/main.rs"),
+        ];
+        let items = reconcile_bundle_names(vec![rec("main.rs"), rec("Cargo.lock")], &files);
+        assert_eq!(items[0].name, "src/main.rs");
+        assert_eq!(items[1].name, "Cargo.lock");
+    }
+
+    #[test]
+    fn bundle_names_already_correct_are_left_alone() {
+        let files = vec![PathBuf::from("/repo/src/main.rs")];
+        let items = reconcile_bundle_names(vec![rec("src/main.rs")], &files);
+        assert_eq!(items[0].name, "src/main.rs");
+        // No file-drop (plain LLM reply): nothing to recover.
+        let items = reconcile_bundle_names(vec![rec("main.rs")], &[]);
+        assert_eq!(items[0].name, "main.rs");
+    }
+
+    #[test]
+    fn duplicate_basenames_pair_by_position() {
+        let files = vec![
+            PathBuf::from("/repo/a/main.rs"),
+            PathBuf::from("/repo/b/main.rs"),
+        ];
+        let items = reconcile_bundle_names(vec![rec("main.rs"), rec("main.rs")], &files);
+        assert_eq!(items[0].name, "a/main.rs");
+        assert_eq!(items[1].name, "b/main.rs");
+    }
+
+    #[test]
+    fn names_list_prefers_the_folder_qualified_name() {
+        let cfg = parse_argv(&args(&["--names"]));
+        // A single dropped file only yields its basename, but the bundle knows
+        // it lived in src/.
+        let files = vec![PathBuf::from("/repo/src/main.rs")];
+        let names = clipboard_name_list(&cfg, "src/main.rs\n```rust\nfn main() {}\n```\n", &files);
+        assert_eq!(names, vec!["src/main.rs"]);
     }
 
     #[test]
