@@ -124,8 +124,11 @@ clipout --diff notes.txt        # Diff clipboard text against notes.txt
 - **No destination** with no mode flag = show only; nothing is written. Files, bundles and images are only saved when you name a destination or pass `--files`, `--llm`, `--image`, `--b64` or `--data`.
 - Trailing `\` or `/` (or an existing directory): always treated as a destination directory, created if needed. Trailing separators are normalized, so `out\`, `out/` and `out\` all mean the same directory.
 - Any other path: treated as a file path for text/images. When pasting copied files and the destination looks like a file, the copy goes into that file's parent directory (with a note), matching the original CLI.
+- `.` and `..` are normalized along with `.`-components and duplicate separators, so `clipout .\test.txt` never reports paths like `C:\dev\test\.\test.txt`.
+- Every paste prints the destination up front (`Pasting 6 item(s) from the clipboard into C:\dev\test`), and nested clipboard entries such as `src\main.rs` or `.termed\settings.json` get their subdirectories created before the copy.
 - `--skip-existing` protects existing files; duplicate filenames within a single paste are disambiguated with ` (2)`, ` (3)`, etc.
 - Copied folders are copied recursively, and a source file is never copied onto itself.
+- A file that vanished from disk after being copied is reported as `source no longer exists`, and copy failures always show both sides (`'<source>' -> '<destination>': <error>`), so it is never ambiguous which folder clipout wrote to.
 
 ## Behavior notes
 

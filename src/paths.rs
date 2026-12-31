@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Destination {
@@ -34,6 +34,35 @@ pub fn is_dir_hint(s: &str) -> bool {
 
 /// Drop trailing separators so `out\`, `out/` and `out` all name the same
 /// directory. Roots (`/`, `\\`, `C:\`) are returned unchanged.
+/// Remove `.` components, collapse `..` lexically, and drop trailing
+/// separators, so `C:\dev\test\.\test.txt` prints as
+/// `C:\dev\test\test.txt`. Roots (`/`, `\`, `C:\`) are preserved.
+pub fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    for c in path.components() {
+        match c {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                has_root = true;
+                out.push(Component::RootDir.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !has_root {
+                    out.push("..");
+                }
+            }
+            Component::Normal(n) => out.push(n),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
 pub fn trim_trailing_separators(raw: &str) -> &str {
     let trimmed = raw.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() || trimmed.ends_with(':') {
@@ -47,12 +76,12 @@ pub fn trim_trailing_separators(raw: &str) -> &str {
 /// a missing path without a separator is treated as a file path.
 pub fn resolve_destination(positional: Option<&str>, cwd: &Path) -> Destination {
     match positional {
-        None => Destination::Dir(cwd.to_path_buf()),
+        None => Destination::Dir(normalize_path(cwd)),
         Some(raw) => {
             let cleaned = trim_trailing_separators(raw);
             let p = PathBuf::from(cleaned);
-            let abs = if p.is_absolute() { p } else { cwd.join(p) };
-            if is_dir_hint(raw) || abs.is_dir() {
+            let abs = normalize_path(&if p.is_absolute() { p } else { cwd.join(p) });
+            if is_dir_hint(raw) || raw == "." || raw == ".." || abs.is_dir() {
                 Destination::Dir(abs)
             } else {
                 Destination::File(abs)
@@ -240,9 +269,16 @@ pub fn copy_path(
         }
         Ok(CopyResult::Dir)
     } else {
+        if !src.exists() {
+            return Err("source no longer exists (was it moved or deleted since it was copied?)".into());
+        }
         let bytes = if dry_run {
             fs::metadata(src).map(|m| m.len()).unwrap_or(0)
         } else {
+            // Nested clipboard entries (e.g. `src\main.rs`) need their parent
+            // directory created before the copy, otherwise fs::copy fails with
+            // "The system cannot find the path specified" (os error 3).
+            ensure_parent(out);
             fs::copy(src, out).map_err(|e| format!("copy: {}", e))?
         };
         stats.files += 1;
@@ -272,6 +308,91 @@ mod tests {
         assert_eq!(safe_relative_path("CON"), None);
         assert_eq!(safe_relative_path("src/NUL.txt"), None);
         assert_eq!(safe_relative_path("a:b.txt"), None);
+    }
+
+    #[test]
+    fn normalizes_dot_and_parent_components() {
+        // Backslashes are ordinary characters on Unix hosts, so the
+        // Windows-style assertion only runs there.
+        #[cfg(windows)]
+        assert_eq!(
+            normalize_path(Path::new("C:\\dev\\test\\.\\test.txt")),
+            PathBuf::from("C:\\dev\\test\\test.txt")
+        );
+        assert_eq!(
+            normalize_path(Path::new("/tmp/work/./out/../out/x")),
+            PathBuf::from("/tmp/work/out/x")
+        );
+        assert_eq!(normalize_path(Path::new("/")), PathBuf::from("/"));
+        assert_eq!(normalize_path(Path::new(".")), PathBuf::from("."));
+
+        let cwd = Path::new("/tmp/work");
+        assert_eq!(
+            resolve_destination(Some("."), cwd),
+            Destination::Dir(PathBuf::from("/tmp/work"))
+        );
+        assert_eq!(
+            resolve_destination(Some(".."), cwd),
+            Destination::Dir(PathBuf::from("/tmp"))
+        );
+        assert_eq!(
+            resolve_destination(Some("./test.txt"), cwd),
+            Destination::File(PathBuf::from("/tmp/work/test.txt"))
+        );
+    }
+
+    #[test]
+    fn nested_entries_get_their_parent_directories_created() {
+        let root = std::env::temp_dir().join(format!("clipout-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src-tree");
+        fs::create_dir_all(src.join("src")).unwrap();
+        fs::create_dir_all(src.join(".termed")).unwrap();
+        fs::write(src.join("Cargo.lock"), b"lock").unwrap();
+        fs::write(src.join("src").join("main.rs"), b"fn main() {}").unwrap();
+        fs::write(src.join(".termed").join("settings.json"), b"{}").unwrap();
+
+        let dest = root.join("dest");
+        fs::create_dir_all(&dest).unwrap();
+
+        let files = vec![
+            src.join("Cargo.lock"),
+            src.join("src").join("main.rs"),
+            src.join(".termed").join("settings.json"),
+        ];
+        let base = common_ancestor(&files).unwrap();
+        assert_eq!(base, src);
+
+        let mut stats = CopyStats::default();
+        let mut used = HashSet::new();
+        for f in &files {
+            let rel = display_relative(f, Some(&base));
+            let out = unique_dest(&dest, &rel, &mut used);
+            copy_path(f, &out, false, false, &mut stats).expect("nested copy should succeed");
+        }
+
+        assert_eq!(stats.failures, 0);
+        assert_eq!(stats.files, 3);
+        assert_eq!(fs::read(dest.join("src").join("main.rs")).unwrap(), b"fn main() {}");
+        assert_eq!(
+            fs::read(dest.join(".termed").join("settings.json")).unwrap(),
+            b"{}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_source_reports_a_clear_error() {
+        let mut stats = CopyStats::default();
+        let err = copy_path(
+            Path::new("/nonexistent/definitely-missing-file"),
+            Path::new("/tmp/clipout-missing-dest-file"),
+            false,
+            false,
+            &mut stats,
+        )
+        .unwrap_err();
+        assert!(err.contains("no longer exists"), "unexpected error: {}", err);
     }
 
     #[test]
