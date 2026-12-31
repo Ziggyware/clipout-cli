@@ -4,13 +4,13 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Copy)]
 enum Edit {
-    Equal(usize, usize),
+    Equal,
     Delete(usize),
     Insert(usize),
 }
 
 fn is_change(e: &Edit) -> bool {
-    !matches!(e, Edit::Equal(_, _))
+    !matches!(e, Edit::Equal)
 }
 
 fn myers_trace(a: &[&str], b: &[&str]) -> Vec<Vec<isize>> {
@@ -76,7 +76,7 @@ fn backtrack(a: &[&str], b: &[&str], trace: &[Vec<isize>]) -> Vec<Edit> {
         while x > prev_x && y > prev_y {
             x -= 1;
             y -= 1;
-            edits.push(Edit::Equal(x as usize, y as usize));
+            edits.push(Edit::Equal);
         }
         if d > 0 {
             if x == prev_x {
@@ -115,7 +115,7 @@ fn build_hunks(edits: &[Edit], context: usize) -> Vec<Hunk> {
     let mut b_pos = vec![0usize; n + 1];
     for (i, e) in edits.iter().enumerate() {
         let (da, db) = match e {
-            Edit::Equal(_, _) => (1, 1),
+            Edit::Equal => (1, 1),
             Edit::Delete(_) => (1, 0),
             Edit::Insert(_) => (0, 1),
         };
@@ -165,10 +165,10 @@ fn build_hunks(edits: &[Edit], context: usize) -> Vec<Hunk> {
 
         for e in &edits[start..hunk_end] {
             match *e {
-                Edit::Equal(ai, _) => {
+                Edit::Equal => {
                     a_count += 1;
                     b_count += 1;
-                    body.push((' ', ai));
+                    body.push((' ', 0));
                 }
                 Edit::Delete(ai) => {
                     a_count += 1;
@@ -286,7 +286,7 @@ fn render_intraline(old: &str, new: &str) -> (String, String) {
     (old_out, new_out)
 }
 
-pub fn colorize_diff(name: &str, unnamed: bool, a: &[&str], b: &[&str], disk_content: &str, clip: &str, hunks: &[Hunk], max_changes: usize) {
+fn colorize_diff(name: &str, unnamed: bool, a: &[&str], b: &[&str], disk_content: &str, clip: &str, hunks: &[Hunk], max_changes: usize) {
     use pal::*;
 
     let a_no_trailing_nl = !disk_content.is_empty() && !disk_content.ends_with('\n');
@@ -408,7 +408,17 @@ pub fn colorize_diff(name: &str, unnamed: bool, a: &[&str], b: &[&str], disk_con
 }
 
 pub fn unified_diff(_cfg: &Cfg, name: &str, unnamed: bool, clip: &str, disk: &Path, max_changes: usize) {
-    let disk_content = fs::read_to_string(disk).unwrap_or_default();
+    let disk_bytes = fs::read(disk).unwrap_or_default();
+    if crate::imgutil::looks_binary(&disk_bytes) || crate::imgutil::looks_binary(clip.as_bytes()) {
+        println!(
+            "\x1b[1;33m{}: binary file ({} bytes on disk, {} bytes on clipboard) — diff unavailable\x1b[0m",
+            name,
+            disk_bytes.len(),
+            clip.len()
+        );
+        return;
+    }
+    let disk_content = String::from_utf8_lossy(&disk_bytes).into_owned();
 
     let a: Vec<&str> = disk_content.lines().collect();
     let b: Vec<&str> = clip.lines().collect();

@@ -7,10 +7,8 @@ pub fn ext_of(path: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-pub fn is_image(path: &str) -> bool {
-    ext_of(path)
-        .as_deref()
-        .map_or(false, |ext| matches!(ext, "png" | "jpg" | "jpeg" | "bmp" | "gif" | "tif" | "tiff"))
+pub fn is_supported_fmt(ext: &str) -> bool {
+    map(&ext.to_lowercase()).is_some()
 }
 
 fn map(ext: &str) -> Option<(&'static str, &'static str)> {
@@ -37,4 +35,25 @@ pub fn resolve_format(path: &str, fmt_override: Option<&str>) -> (&'static str, 
         }
     }
     ("Png", "image/png".to_string(), "png".to_string())
+}
+
+/// Cheap heuristic for deciding whether a file's bytes are binary (for diff
+/// and trace previews).
+pub fn looks_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8192).any(|&b| b == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_supported_formats() {
+        assert!(is_supported_fmt("png"));
+        assert!(is_supported_fmt("JPEG"));
+        assert!(is_supported_fmt("tiff"));
+        assert!(!is_supported_fmt("webp"));
+        assert_eq!(ext_of("notes.txt").as_deref(), Some("txt"));
+        assert_eq!(ext_of("shot.PNG").as_deref(), Some("png"));
+    }
 }
